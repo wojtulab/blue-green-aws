@@ -51,6 +51,8 @@ Interactive PowerShell tool for managing AWS RDS instances, Blue/Green deploymen
 | **Recommendation List** | AWS Compute Optimizer findings |
 | **Storage Health** | CloudWatch storage metrics with Used% and color-coded thresholds |
 | **Snapshot Retention Audit** | Manual snapshot age distribution and quota audit |
+| **BG Patching Analysis** | Blue/Green patching readiness for one configured client (CSV) |
+| **Minor Upgrade Sheet** | Highest minor (not major) upgrade target for a client's instance list, with a proposed patching date — `.xlsx` |
 
 All reports support **CSV/HTML export**.
 
@@ -79,96 +81,24 @@ Basic EC2 instance operations: select, start, stop, create/remove snapshots, and
 
 ## Installation (Windows)
 
-### 1. Install PowerShell 7
+1. **PowerShell 7** (recommended): `winget install --id Microsoft.PowerShell --source winget`, or the `.msi` from the [PowerShell releases page](https://github.com/PowerShell/PowerShell/releases/latest).
+2. **AWS CLI v2** from the [AWS CLI page](https://aws.amazon.com/cli/); check with `aws --version`.
+3. **Download the tool**: the zip from [Releases](https://github.com/wojtulab/blue-green-aws/releases) or **Code → Download ZIP**, and unpack it to a folder, e.g. `C:\Tools\rds-manager\`. Keep the `src\` folder next to `rds_bg_manager.ps1` — the main file loads the parts from there and checks them against `src.manifest.json`.
+4. **Run**: double-click **`rds_bg_manager.bat`**. It unblocks the downloaded files (including `src\*.ps1`), bypasses the execution policy for this run and starts PowerShell 7, or Windows PowerShell 5.1 when 7 is not installed.
 
-PowerShell 7 (`pwsh`) is recommended — it enables parallel snapshot/OS update execution and has better rendering support.
-
-**Option A — winget (Windows 10/11):**
-
-```powershell
-winget install --id Microsoft.PowerShell --source winget
-```
-
-**Option B — direct download:**
-
-Download the `.msi` installer from the [PowerShell GitHub releases page](https://github.com/PowerShell/PowerShell/releases/latest) and run it.
-
-After installation, open **PowerShell 7** from the Start menu (it appears as `pwsh` or `PowerShell 7`), not the old Windows PowerShell 5.1.
+Manual start: `pwsh -ExecutionPolicy Bypass -File .\rds_bg_manager.ps1` (unblock first: `Get-ChildItem -Recurse *.ps1 | Unblock-File`).
 
 ---
 
-### 2. Install AWS CLI v2
+## Updating
 
-Download and run the installer from the [AWS CLI v2 page](https://aws.amazon.com/cli/). Verify:
+At startup the tool checks whether a newer version is published (10 s timeout) and, if you agree, opens this repository in the browser. **It never downloads or replaces itself** — you update by hand:
 
-```powershell
-aws --version
-# aws-cli/2.x.x ...
-```
+1. Close the tool.
+2. **Delete the old `src\` folder** — the tool refuses to start when `src\` holds a part not listed in `src.manifest.json`.
+3. Unpack the new zip over the folder.
 
----
-
-### 3. Download the script
-
-Copy `rds_bg_manager.ps1` (and optionally `rds_bg_manager.config.ps1`) to a local folder, e.g. `C:\Tools\rds-manager\`.
-
----
-
-### 4. Unblock the files
-
-Windows marks files downloaded from the internet as blocked. Scripts won't run until unblocked.
-
-**In PowerShell 7 (run as yourself, no admin needed):**
-
-```powershell
-Unblock-File -Path "C:\Tools\rds-manager\rds_bg_manager.ps1"
-Unblock-File -Path "C:\Tools\rds-manager\rds_bg_manager.config.ps1"
-```
-
-Or unblock both at once:
-
-```powershell
-Get-ChildItem "C:\Tools\rds-manager\*.ps1" | Unblock-File
-```
-
-You can also unblock via Explorer: right-click the file → **Properties** → tick **Unblock** → OK.
-
----
-
-### 5. Set execution policy
-
-PowerShell blocks unsigned scripts by default. Set the policy for your user (no admin required):
-
-```powershell
-Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
-```
-
-`RemoteSigned` allows local scripts and unblocked downloaded scripts to run freely.
-
----
-
-### 6. Run the script
-
-**Quick Start (Windows):**
-Simply double-click **`rds_bg_manager.bat`**. It will automatically unblock files, bypass the execution policy, and launch using PowerShell 7 (or fallback to Windows PowerShell 5.1).
-
-**Or run manually in PowerShell:**
-
-```powershell
-# Open PowerShell 7 (pwsh) and navigate to the script folder:
-cd C:\Tools\rds-manager
-
-# Run:
-pwsh .\rds_bg_manager.ps1
-```
-
-If you get a policy error in manual mode, you can bypass it:
-
-```powershell
-pwsh -ExecutionPolicy Bypass -File .\rds_bg_manager.ps1
-```
-
-> **Do not use Windows PowerShell 5.1 (`powershell.exe`)** for this tool if you can avoid it — some rendering and parallel features require PS 7.
+Your `rds_bg_manager.settings.json`, `clients\`, `logs\`, `reports\` and `sqlbuilds.json` stay untouched.
 
 ---
 
@@ -211,23 +141,23 @@ type = rw
 
 ---
 
+
+---
+
 ## Configuration
 
-External config file: **`rds_bg_manager.config.ps1`** (same directory as the script).
+**`rds_bg_manager.config.psd1`** (next to the script) — data only, no code:
 
-```powershell
-@{
-    WindowTitle   = "AWS RDS BLUE/GREEN DEPLOYMENT TOOL by WK"
-    UpdateUrl     = "https://raw.githubusercontent.com/wojtulab/blue-green-aws/refs/heads/main/rds_bg_manager.ps1"
-    LogFileFormat = "rds_manager_{0:yyyyMMdd}.log"
-}
-```
+| Key | Description |
+|-----|-------------|
+| `WindowTitle` | Terminal window title |
+| `UpdateUrl` | Raw URL of this repo's `src/00-Header.ps1` — version check only |
+| `RepoUrl` | Page opened in the browser when a newer version is out (must be `https://`) |
+| `LogFileFormat` | Log file name pattern (`{0}` = date) |
+| `SsoAllowedHosts` | Extra login hosts the optional SSO automation may type credentials into (e.g. a company ADFS page) |
+| `ProtectionWindowHours` | Hours after a switchover during which deleting the old Blue needs its name typed (default 24) |
 
-| Key | Description | Default |
-|-----|-------------|---------|
-| `WindowTitle` | Terminal window title | `AWS RDS Blue/Green Manager` |
-| `UpdateUrl` | URL for OTA update check | GitHub raw URL |
-| `LogFileFormat` | Log filename pattern (`{0}` = date) | `rds_manager_YYYYMMDD.log` |
+Choices made in the **Settings** menu are saved in `rds_bg_manager.settings.json` (created by the tool; contains no secrets — it is not part of this repo).
 
 ---
 
@@ -258,32 +188,53 @@ External config file: **`rds_bg_manager.config.ps1`** (same directory as the scr
 
 ---
 
-## Architecture
+## Minor Upgrade Sheet (RDS Management → Other Reports)
 
-```
-rds_bg_manager.bat          Windows launcher (auto-unblock, bypass policy)
-rds_bg_manager.ps1          Main script
-rds_bg_manager.config.ps1   External configuration (optional)
-rds_bg_notifications.json   Notifications & tracking config (auto-created)
-logs/rds_manager_YYYYMMDD.log    Daily log file (auto-created)
-logs/tracked_deployments.json    Deployment tracker state (auto-created)
-```
+Works for the client chosen in **Settings → Minor upgrade sheet client**.
 
-### Key Technical Details
+1. Put the client's instance list in `clients\<SSO session name>.tsv` — one instance per line, tab-separated: `DBInstanceID`, `ENV` (`prod`/`nonprod`), `Type`, `Client`, `Engine` (optional further columns up to 12; cells pasted from Excel work). If the file is missing, the tool writes `clients\_EXAMPLE.tsv`.
+2. The tool scans every AWS profile of the client in the chosen regions (Enter = `eu-west-1` + `eu-west-3`) and looks up instances it did not find in the other European regions.
+3. Target = the highest valid upgrade target that is **not** a major version upgrade.
+4. Output: `reports\MinorUpgrade_<client>_<time>.xlsx` with a proposed patching date — nonprod next week at 12:00, prod a week later at 20:00, Monday–Thursday (Friday as spare), at most *N* servers per day (Settings).
 
-- **Flicker-free rendering** — `StringBuilder` + `[Console]::SetCursorPosition` instead of `Clear-Host`
-- **Data caching** — RDS instances cached with 60-second TTL, force refresh via F5
-- **AWS API resilience** — `Invoke-AWS-WithRetry` with exponential backoff + jitter for throttling
-- **Automatic SSO refresh** — detects expired tokens and prompts re-login
-- **OTA updates** — checks GitHub for new versions at startup (10s timeout)
-- **Parallel execution** — multi-snapshot and OS update use `ForEach-Object -Parallel` on PS7+
-- **Optimized Blue/Green pre-load** — two-stage background job: engine-version lookup (blocking, ~3-5s) + parameter-group lookup (non-blocking, runs while user selects version). Eliminates ~25s UI freeze on typical AWS call delays
+Rows with Type `sur EC2` (SQL Server on EC2) are read through SSM Run Command (registry read only, no change on the machine). The SSO role needs `ssm:DescribeInstanceInformation`, `ssm:SendCommand` and `ssm:ListCommandInvocations`; without them those rows are listed as **EC2 NOT COVERED** — use `Check-SqlVersions.ps1 -Local` on the server instead.
 
 ---
 
-## Logging
+## Check-SqlVersions.ps1 (standalone)
 
-All operations are logged to daily files (`rds_manager_YYYYMMDD.log`) in the `logs` folder next to the script. Log entries include timestamps and are written via the `Write-Log` function which outputs to both console and file.
+SQL Server version and CU check against the dbatools build list — no AWS, PowerShell 5.1+.
+
+```powershell
+.\Check-SqlVersions.ps1 -UpdateBuilds          # download sqlbuilds.json (machine with internet)
+.\Check-SqlVersions.ps1                        # scan the servers from clients\*.lst with one SQL login
+.\Check-SqlVersions.ps1 -Local                 # on the server itself (RDP): registry, no login, TSV for Excel
+```
+
+Server list line: `name<TAB>ip<TAB>domain` (ip and domain optional; name may carry `\instance` or `,port`). Create the minimal login with `create_sqlserver_login.sql` (CONNECT SQL only). Output: `sql_versions_report.csv` and a console table (Product, Build, CU, LatestCU, CUsBehind, SupportedUntil, Status).
+
+---
+
+## Files
+
+```
+rds_bg_manager.bat              Windows launcher (unblock, bypass policy, prefers pwsh)
+rds_bg_manager.ps1              Main file: checks src\ against src.manifest.json and loads it
+src\*.ps1, src.manifest.json    The tool's code, in parts
+rds_bg_manager.config.psd1      Configuration
+Check-SqlVersions.ps1           Standalone SQL Server version check
+create_sqlserver_login.sql      Minimal login for Check-SqlVersions.ps1
+schema_patching_bg.txt          Input format for BG Patching Analysis
+
+Created by the tool:
+rds_bg_manager.settings.json    Settings menu choices
+rds_bg_notifications.json       Notifications & tracking
+logs\                           Daily log, audit log (audit_YYYYMM.jsonl), deployment tracker
+reports\                        Report exports
+clients\                        Your client instance / server lists
+```
+
+Reports and inventories contain instance names — keep them out of public places.
 
 ---
 

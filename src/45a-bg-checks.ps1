@@ -1,0 +1,230 @@
+﻿function Get-BGSwPendingMaintenance {
+    # Pending maintenance actions of one resource (action names). Throws on AWS errors - the caller decides.
+    param([string]$Arn)
+    if (-not $Arn -or $Arn -notlike 'arn:*') { return @() }
+    $data = Invoke-AwsJson -Arguments @("rds", "describe-pending-maintenance-actions", "--resource-identifier", $Arn, "--profile", $global:AWSProfile)
+    return @(@($data.PendingMaintenanceActions) | ForEach-Object { @($_.PendingMaintenanceActionDetails) } | Where-Object { $_ } | ForEach-Object { [string]$_.Action })
+}
+
+function Get-BGSwPreSwitchoverChecks {
+    <#
+    .DESCRIPTION
+    R1 / DBA-7: THE list of checks before a switchover. The single flow and the batch flow both call it, and the
+    single flow calls it again right before the switchover command. Read-only: fresh describes, no cache.
+    Row: Id, Name, Status (PASS | WARN | FAIL | UNKNOWN | BLOCKED), Blocking, Detail, Lag.
+      Blocking $true: the switchover is not allowed without FORCE (FAIL and UNKNOWN always block).
+      BLOCKED: lag above the threshold - the operator may wait for it (not a failure of the deployment).
+    Aurora rules are the ones the AWS "Limitations and considerations for Aurora blue/green deployments" page
+    states as not supported; documented limits that cannot be checked from here are WARN rows.
+    #>
+    param([Parameter(Mandatory = $true)]$Deployment, [int]$LookbackMinutes = 15, $Lag = $null)
+    $rows = New-Object System.Collections.Generic.List[object]
+    $add = { param($Id, $Name, $Status, $Blocking, $Detail, $Lag = $null, $Data = $null) $rows.Add([PSCustomObject]@{ Id = $Id; Name = $Name; Status = $Status; Blocking = [bool]$Blocking; Detail = $Detail; Lag = $Lag; Data = $Data }) }
+
+    # 1. deployment status
+    $st = [string]$Deployment.Status
+    if ($st -eq 'AVAILABLE') { & $add 'status' 'Deployment status' 'PASS' $false 'AVAILABLE' }
+    else { & $add 'status' 'Deployment status' 'FAIL' $true "$st (must be AVAILABLE)" }
+
+    # 2. tasks
+    $tasks = @(@($Deployment.Tasks) | Where-Object { $null -ne $_ })
+    if ($tasks.Count -eq 0) { & $add 'tasks' 'Tasks' 'WARN' $false 'no task data' }
+    elseif (Test-BGSwTasksComplete $Deployment) { & $add 'tasks' 'Tasks' 'PASS' $false 'all COMPLETED' }
+    else { & $add 'tasks' 'Tasks' 'FAIL' $true ('incomplete: ' + (@($tasks | Where-Object { $_.Status -ne 'COMPLETED' -and $_.Status -ne 'N/A' } | ForEach-Object { "$($_.Name)=$($_.Status)" }) -join ', ')) }
+
+    # 3. roles
+    $roles = Get-BGSwDeploymentRoles -Deployment $Deployment
+    if ($roles.RolesCertain) { & $add 'roles' 'Roles' 'PASS' $false "certain ($($roles.Status))" }
+    else { & $add 'roles' 'Roles' 'FAIL' $true "not certain while $($roles.Status)" }
+
+    # 4. engine versions and both members
+    $srcD = $null; $tgtD = $null
+    try {
+        $srcD = Get-BGSwResourceDetails -Id $roles.Source.Id -Type $roles.Source.Type
+        $tgtD = Get-BGSwResourceDetails -Id $roles.Target.Id -Type $roles.Target.Type
+    } catch {
+        Write-RdsIgnored $_
+    }
+    if ($srcD -and $tgtD) { & $add 'versions' 'Engine versions' 'PASS' $false "$($srcD.Engine) $($srcD.EngineVersion) -> $($tgtD.EngineVersion)" $null @{ TargetVersion = [string]$tgtD.EngineVersion } }
+    else { & $add 'versions' 'Engine versions' 'UNKNOWN' $true 'could not read both members' }
+
+    # 5. replica lag (fresh datapoints only; BLOCKED is a wait-able state, BROKEN and UNKNOWN never pass)
+    $lag = if ($null -ne $Lag) { $Lag } else { Get-BGSwLagInfo -Deployment $Deployment -LookbackMinutes $LookbackMinutes }
+    $gate = Get-BGSwLagGate -Lag $lag
+    switch ($gate) {
+        'READY'   { & $add 'lag' 'Replica lag' 'PASS' $false $lag.Text $lag }
+        'BLOCKED' { & $add 'lag' 'Replica lag' 'BLOCKED' $true $lag.Text $lag }
+        'BROKEN'  { & $add 'lag' 'Replica lag' 'FAIL' $true "replication is not running - $($lag.Text)" $lag }
+        default   { & $add 'lag' 'Replica lag' 'UNKNOWN' $true "no fresh datapoint - $($lag.Text)" $lag }
+    }
+
+    # 6. documented Aurora limits (only when the production is an Aurora cluster)
+    if ($srcD -and $srcD.Type -eq 'cluster') {
+        if ($srcD.GlobalClusterId) { & $add 'aurora-global' 'Aurora global database' 'FAIL' $true "'$($srcD.Id)' is a member of global database '$($srcD.GlobalClusterId)' - not supported with blue/green" }
+        if ($srcD.EngineMode -eq 'serverless') { & $add 'aurora-serverless' 'Aurora Serverless v1' 'FAIL' $true 'Serverless v1 clusters are not supported with blue/green' }
+        if ($srcD.Status -eq 'stopped') { & $add 'aurora-stopped' 'Cluster state' 'FAIL' $true 'the cluster is stopped - a cluster in a blue/green deployment cannot be stopped or started' }
+        if ($srcD.MasterSecretArn) { & $add 'aurora-secret' 'Master password' 'FAIL' $true 'managed master password (Secrets Manager) is not supported with blue/green' }
+        if ($srcD.BacktrackWindow -gt 0) { & $add 'aurora-backtrack' 'Backtrack' 'WARN' $false "backtrack window $($srcD.BacktrackWindow) s - a forced backtrack on the blue breaks the deployment" }
+        if ($srcD.Engine -eq 'aurora-postgresql') { & $add 'aurora-pg-limits' 'Aurora PostgreSQL limits' 'WARN' $false 'DDL/DCL, large objects and sequences are not replicated to green - review (not checkable here)' }
+        & $add 'aurora-proxy' 'RDS Proxy' 'WARN' $false 'not checked here - blue/green does not support RDS Proxy on the blue cluster (AWS docs)'
+    }
+
+    # 7. read replicas of the production (DBA-12): they stay on the old Blue and block its stop / delete
+    if ($srcD -and @($srcD.ReadReplicas).Count -gt 0) {
+        & $add 'read-replicas' 'Read replicas' 'WARN' $false ("production has read replicas: " + (@($srcD.ReadReplicas) -join ', ') + ' - they block stopping or deleting the old Blue')
+    }
+
+    # 8. pending maintenance actions of the production (DBA-13 / R1)
+    if ($srcD -and $srcD.Arn) {
+        try {
+            $pending = @(Get-BGSwPendingMaintenance -Arn $srcD.Arn)
+            if ($pending.Count -gt 0) { & $add 'maintenance' 'Pending maintenance' 'WARN' $false ("pending: " + ($pending -join ', ')) }
+            else { & $add 'maintenance' 'Pending maintenance' 'PASS' $false 'none' }
+        } catch {
+            & $add 'maintenance' 'Pending maintenance' 'UNKNOWN' $false "could not read ($(Get-AwsErrorKind $_))"
+        }
+    }
+    return $rows.ToArray()
+}
+
+function Get-BGSwBlockingChecks {
+    # The rows that stop a switchover without FORCE (lag BLOCKED is handled by the wait options, so it is not listed here).
+    param([object[]]$Rows)
+    return @($Rows | Where-Object { $_ -and $_.Blocking -and $_.Status -ne 'BLOCKED' })
+}
+
+
+
+
+
+function Save-RdsRunbook {
+    # R4: the runbook of a dry run as Markdown and JSON in the reports folder: ordered commands, the check results
+    # (R1), the state file (R2) and the undo line per operation. Returns the Markdown path.
+    param([string]$Title, [object[]]$Checks = @(), [string]$StatePath = '')
+    $dir = Get-ExportReportsDirectory
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $steps = @($global:RdsRunbookSteps | Where-Object { $_ })
+    $safeTitle = ($Title -replace '[^A-Za-z0-9_.-]+', '_').Trim('_')
+    $base = Join-Path $dir ("runbook_{0}_{1}" -f $safeTitle, $stamp)
+    $md = New-Object System.Collections.Generic.List[string]
+    $md.Add("# Runbook: $Title")
+    $md.Add('')
+    $md.Add("Generated $stamp (dry run - nothing was changed). Commands in the order they would run.")
+    $md.Add('')
+    if ($StatePath) { $md.Add("State before the change: ``$StatePath``"); $md.Add('') }
+    if (@($Checks).Count -gt 0) {
+        $md.Add('## Checks')
+        $md.Add('')
+        $md.Add('| Check | Status | Detail |')
+        $md.Add('|---|---|---|')
+        foreach ($c in @($Checks)) { $md.Add("| $($c.Name) | $($c.Status) | $(("$($c.Detail)") -replace '\|', '/') |") }
+        $md.Add('')
+    }
+    $md.Add('## Steps')
+    $md.Add('')
+    if ($steps.Count -eq 0) { $md.Add('(no change commands)') }
+    foreach ($s in $steps) {
+        $md.Add("$($s.Order). ``$($s.Command)``")
+        $md.Add("   - effect: $(if ($s.Irreversible) { 'IRREVERSIBLE' } else { 'reversible' })")
+        $md.Add("   - undo: $($s.Rollback)")
+    }
+    $md.Add('')
+    $md.Add('Reversible = can be undone with the command in the undo line. Irreversible = the undo needs a restore, or is impossible.')
+    [System.IO.File]::WriteAllText("$base.md", ($md -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    $json = [ordered]@{ title = $Title; generated = $stamp; stateFile = $StatePath; checks = @($Checks | ForEach-Object { [ordered]@{ name = $_.Name; status = $_.Status; detail = "$($_.Detail)" } }); steps = @($steps | ForEach-Object { [ordered]@{ order = $_.Order; command = $_.Command; irreversible = $_.Irreversible; undo = $_.Rollback } }) }
+    [System.IO.File]::WriteAllText("$base.json", (($json | ConvertTo-Json -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    return "$base.md"
+}
+
+function Wait-BGSwCountdown {
+    # DBA-8: counts down -Seconds (the remaining time is printed every 10 s); $true when ESC was pressed.
+    param([int]$Seconds = 60, [string]$Label = 'Starting')
+    for ($left = $Seconds; $left -gt 0; $left -= 10) {
+        Write-Host ("  {0}: {1} s left - ESC cancels" -f $Label, $left) -ForegroundColor Yellow
+        if (Wait-BGSwEscape -Seconds ([math]::Min(10, $left))) { return $true }
+    }
+    return $false
+}
+
+function Show-BGSwOutcomeCheck {
+    # DBA-18: after a failed or rolled-back switchover the state is READ, not guessed: the production is described again and
+    # compared with the state saved before the switchover (immutable resource id).
+    param([string]$BGDeploymentId, [string]$ProductionId, [string]$ProductionType = 'db')
+    $saved = Get-BGSwSavedProductionResourceId -BGDeploymentId $BGDeploymentId
+    try {
+        $p = Get-BGSwResourceDetails -Id $ProductionId -Type $ProductionType
+    } catch {
+        Write-Host "  Production '$ProductionId' could not be read ($(Get-AwsErrorKind $_)) - its state is UNKNOWN." -ForegroundColor Red
+        return
+    }
+    if (-not $p) { Write-Host "  Production '$ProductionId' does not exist now." -ForegroundColor Red; return }
+    if (-not $saved) { Write-Host "  Production '$ProductionId': status $($p.Status) (no state saved for this deployment in this session - the resource cannot be compared)." -ForegroundColor Yellow; return }
+    if ($p.ResourceId -eq $saved) { Write-Host "  Production '$ProductionId' is UNCHANGED - the same resource as before the switchover (status $($p.Status))." -ForegroundColor Green }
+    else { Write-Host "  Production '$ProductionId' is a DIFFERENT resource than before the switchover (status $($p.Status)) - check it before any other step." -ForegroundColor Red }
+}
+
+function New-BGSwPreSwitchSnapshotName {
+    # Snapshot identifier for the restore point before a switchover: lower-case letters, digits and single hyphens, max 63.
+    param([string]$Id)
+    $clean = (("$Id").ToLowerInvariant() -replace '[^a-z0-9]+', '-').Trim('-')
+    $name = "pre-switch-$clean-$((Get-Date).ToString('yyyyMMdd-HHmm'))"
+    if ($name.Length -gt 63) { $name = $name.Substring(0, 63).TrimEnd('-') }
+    return $name
+}
+
+function Show-BGSwOldBluesPending {
+    # Returns $true when at least one old Blue is listed.
+    # Start of a profile session: the old Blues (tag bg-old-blue=true) that still wait for a decision, with the time since
+    # their switchover. A stopped instance is started again by AWS after 7 days (the reminder).
+    try {
+        $nowUtc = [datetime]::UtcNow
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $utc = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+        $pending = @()
+        foreach ($i in @(Get-CachedRDSInstances -Quiet)) {
+            $tags = @($i.TagList | Where-Object { $_ })
+            if (@($tags | Where-Object { $_.Key -eq 'bg-old-blue' -and "$($_.Value)" -eq 'true' }).Count -eq 0) { continue }
+            $dateText = [string](@($tags | Where-Object { $_.Key -eq 'bg-switchover-date' } | ForEach-Object { $_.Value }) + '')[0]
+            $when = [datetime]::MinValue
+            $age = 'unknown age'
+            if ($dateText -and [datetime]::TryParseExact($dateText, "yyyy-MM-dd'T'HH:mm:ss'Z'", $inv, $utc, [ref]$when)) {
+                $age = ('{0:N0} h ago' -f ($nowUtc - $when).TotalHours)
+            } elseif ($dateText -and [datetime]::TryParseExact($dateText, 'yyyy-MM-dd', $inv, $utc, [ref]$when)) {
+                $age = ('about {0:N0} day(s) ago' -f ($nowUtc - $when).TotalDays)
+            }
+            $pending += "$($i.DBInstanceIdentifier) [$($i.DBInstanceStatus)], switched over $age"
+        }
+        if ($pending.Count -gt 0) {
+            Write-Host "Old Blue(s) waiting for a decision (delete or keep):" -ForegroundColor Yellow
+            foreach ($p in $pending) { Write-Host "  - $p" -ForegroundColor Yellow }
+            Write-Host "  A stopped instance is started again by AWS after 7 days. Use 'Delete Blue/Green Deployment'." -ForegroundColor DarkYellow
+        }
+        return ($pending.Count -gt 0)
+    } catch { Write-RdsIgnored $_; return $false }
+}
+
+function Add-BGSwLagSample {
+    # DBA-6/R3 history: one line per lag reading of a deployment in logs\lag_<deployment>.jsonl (the trend is read from it).
+    param([string]$BGDeploymentId, $Lag)
+    try {
+        if (-not $Lag) { return }
+        $safe = ("$BGDeploymentId" -replace '[^A-Za-z0-9_.-]+', '_')
+        $line = [ordered]@{ ts = (Get-Date).ToString('o'); value = $Lag.Value; ageSeconds = $Lag.AgeSeconds; fresh = [bool]$Lag.Fresh; text = "$($Lag.Text)" }
+        Add-TextLine -Path (Join-Path $global:LogDir "lag_$safe.jsonl") -Text (([PSCustomObject]$line | ConvertTo-Json -Compress) + "`n")
+    } catch { Write-RdsIgnored $_ }
+}
+
+function Get-BGSwSavedProductionResourceId {
+    # R2/W-5: the immutable resource id (DbiResourceId / DbClusterResourceId) of the production that was saved before
+    # the switchover of this deployment, or $null when no state is known for it in this session.
+    param([string]$BGDeploymentId)
+    if (-not $global:BGSwStateByDeployment -or -not $global:BGSwStateByDeployment.ContainsKey($BGDeploymentId)) { return $null }
+    $path = [string]$global:BGSwStateByDeployment[$BGDeploymentId]
+    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $null }
+    try {
+        $saved = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json
+        if ($saved.production -and $saved.production.resourceId) { return [string]$saved.production.resourceId }
+    } catch { Write-RdsIgnored $_ }
+    return $null
+}

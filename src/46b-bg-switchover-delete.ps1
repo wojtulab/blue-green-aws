@@ -1,0 +1,309 @@
+﻿function Invoke-BatchSwitchoverStop-Interactive {
+    <#
+    .DESCRIPTION
+    Batch version of Invoke-Switchover-Interactive: multi-select several Blue/Green deployments,
+    switch all of them over, then stop each old Blue once its switchover completed. There is no
+    per-deployment stop Y/n - auto-stop is the point of this command. The old Blue is identified with
+    Resolve-BGOldBlueTarget (no fallback to the original name, which is the new production); a stop
+    that is skipped gets its reason in the summary.
+    #>
+    if (-not (Assert-WritableProfile 'Batch switchover')) { Read-Host "Press Enter to menu..." | Out-Null; return }
+
+    # The status is part of the label, so typing e.g. AVAILABLE in the picker filters by status.
+    $picked = @(Select-BGSwDeployment -Title "Select Deployments for Batch Switchover + Stop Old Blue (type e.g. AVAILABLE to filter by status)" -MultiSelect -ShowReadiness)
+    if ($picked.Count -eq 0) { return }
+
+    $timeout = Read-BGSwSwitchoverTimeout -Prompt "Switchover timeout in seconds per deployment (AWS minimum 30)"
+    if ($null -eq $timeout) { Write-Host "Operation cancelled." -ForegroundColor Yellow; Read-Host "Press Enter to menu..." | Out-Null; return }
+    $lagRetryDelay = Read-BGSwIntegerInRange -Prompt "Delay in seconds between replica lag re-checks" -Min 1 -Max 300 -Default 5
+    if ($null -eq $lagRetryDelay) { Write-Host "Operation cancelled." -ForegroundColor Yellow; Read-Host "Press Enter to menu..." | Out-Null; return }
+
+    $retrySet = Read-BGSwRollbackRetrySettings
+    if ($null -eq $retrySet) { Write-Host "Operation cancelled." -ForegroundColor Yellow; Read-Host "Press Enter to menu..." | Out-Null; return }
+
+    # --- Pre-check (fresh status / tasks / replica lag) - a failing deployment is excluded ---
+    $maxLagRetries = 3
+    $candidates = @()
+    foreach ($p in $picked) {
+        $c = [PSCustomObject]@{
+            BGId = [string]$p.BlueGreenDeploymentIdentifier; BGName = [string]$p.BlueGreenDeploymentName
+            SourceId = ''; SourceType = 'db'; TargetVersion = $null; SourceVersion = $null; Status = [string]$p.Status
+            TasksOk = $false; LagText = 'not checked'; LagAttempt = 0; Eligible = $false; FailReason = ''
+            FinalStatus = ''; SwitchoverError = ''; Attempts = 1; RetryNote = ''; OldBlueId = ''; OldBlueType = ''; StopResult = ''; Verify = $null
+            FirstBlockingIds = @(); Checks = @()
+        }
+        $candidates += $c
+        $fetch = Get-BGSwDeploymentFresh -Identifier $c.BGId -Attempts 2 -DelaySeconds 3
+        if (-not $fetch.Ok) { $c.FailReason = "could not read the deployment ($($fetch.Kind))"; continue }
+        if ($null -eq $fetch.Deployment) { $c.FailReason = "the deployment no longer exists"; continue }
+        $bgObj = $fetch.Deployment
+        $roles = Get-BGSwDeploymentRoles -Deployment $bgObj
+        $c.Status = $roles.Status
+        $c.SourceId = $roles.Source.Id
+        $c.SourceType = $roles.Source.Type
+        $reasons = @()
+        if ($roles.SwitchedOver) { $reasons += "already switched over" }
+        elseif ($c.Status -ne 'AVAILABLE') { $reasons += "status is $($c.Status)" }
+        $c.TasksOk = Test-BGSwTasksComplete $bgObj
+        if (-not $c.TasksOk) { $reasons += "tasks incomplete" }
+        if ([string]::IsNullOrWhiteSpace($c.SourceId)) { $reasons += "no Source" }
+        if ($reasons.Count -eq 0) {
+            $lag = Get-BGSwLagInfo -Deployment $bgObj -LookbackMinutes 15
+            $lagEsc = $false
+            while ((Get-BGSwLagGate -Lag $lag) -eq 'BLOCKED' -and $c.LagAttempt -lt $maxLagRetries -and -not $lagEsc) {
+                $c.LagAttempt++
+                Write-Log "Replica lag $($lag.Text) on $($c.BGName) - retry $($c.LagAttempt)/$maxLagRetries in ${lagRetryDelay}s (ESC = stop retrying)..." -ForegroundColor Yellow
+                # BG-3: the pause can be interrupted (it used to be an unbreakable Start-Sleep)
+                $lagEsc = Wait-BGSwEscape -Seconds $lagRetryDelay
+                $lag = Get-BGSwLagInfo -Deployment $bgObj -LookbackMinutes 5
+            }
+            $c.LagText = $lag.Text
+            # R1: the same check list as the single flow (the lag above, with its retries, is passed in)
+            $rows = @(Get-BGSwPreSwitchoverChecks -Deployment $bgObj -Lag $lag)
+            $c.Checks = $rows
+            $c.FirstBlockingIds = @(Get-BGSwBlockingChecks -Rows $rows | ForEach-Object { $_.Id })
+            foreach ($row in @(Get-BGSwBlockingChecks -Rows $rows | Where-Object { $_.Id -ne 'lag' -and @('status', 'tasks', 'roles') -notcontains $_.Id })) {
+                $reasons += "$($row.Name): $($row.Detail)"
+            }
+            switch (Get-BGSwLagGate -Lag $lag) {
+                'BLOCKED' { $reasons += "replica lag $($lag.Text) after $($c.LagAttempt) retries" }
+                'BROKEN' { $reasons += "replica lag BROKEN ($($lag.Text)) - replication is not running" }
+                'UNKNOWN' { $reasons += "replica lag unknown ($($lag.Text)) - run the single switchover and FORCE it if you accept that" }
+            }
+            # DBA-11: a version that cannot be read is UNKNOWN (shown, and the deployment is skipped) - never a silent skip of the check
+            try {
+                $tg = Get-BGSwResourceDetails -Id $roles.Target.Id -Type $roles.Target.Type
+                $c.TargetVersion = if ($tg) { [string]$tg.EngineVersion } else { 'UNKNOWN' }
+            } catch {
+                Write-RdsIgnored $_
+                $c.TargetVersion = 'UNKNOWN'
+            }
+            try {
+                $sv = Get-BGSwResourceDetails -Id $roles.Source.Id -Type $roles.Source.Type
+                $c.SourceVersion = if ($sv) { [string]$sv.EngineVersion } else { 'UNKNOWN' }
+            } catch { Write-RdsIgnored $_; $c.SourceVersion = 'UNKNOWN' }
+            if ($c.TargetVersion -eq 'UNKNOWN') { $reasons += 'target engine version could not be read' }
+        }
+        $c.Eligible = ($reasons.Count -eq 0)
+        $c.FailReason = ($reasons -join "; ")
+    }
+
+    Show-Header
+    Write-Host "==================================================" -ForegroundColor Cyan
+    Write-Host "  BATCH SWITCHOVER + STOP OLD BLUE - PRE-CHECK" -ForegroundColor Cyan
+    Write-Host "==================================================" -ForegroundColor Cyan
+    Write-Host ""
+    foreach ($c in $candidates) {
+        $lagText = $c.LagText
+        if ($c.LagAttempt -gt 0) { $lagText += " (after $($c.LagAttempt) retries)" }
+        $tasksText = if ($c.TasksOk) { "OK" } else { "INCOMPLETE" }
+        $tag = if ($c.Eligible) { "[INCLUDE]" } else { "[SKIP]   " }
+        $color = if ($c.Eligible) { "Green" } else { "Red" }
+        $reason = if ($c.Eligible) { "" } else { "  -> $($c.FailReason)" }
+        $verText = "Version=$($c.SourceVersion) -> $(if ($c.TargetVersion) { $c.TargetVersion } else { '?' })"
+        Write-Host "  $tag $($c.BGName)  Status=$($c.Status) Tasks=$tasksText Lag=$lagText $verText$reason" -ForegroundColor $color
+    }
+    Write-Host ""
+
+    $toRun = @($candidates | Where-Object { $_.Eligible })
+    if ($toRun.Count -eq 0) {
+        Write-Host "No selected deployment passed the pre-check. Nothing to do." -ForegroundColor Yellow
+        Read-Host "Press Enter to menu..." | Out-Null
+        return
+    }
+
+    Write-Host "This will SWITCH OVER (timeout $timeout s each) and then STOP the old Blue of:" -ForegroundColor Yellow
+    if ($retrySet.Retries -gt 0) { Write-Host "  After a rollback by AWS each deployment is retried up to $($retrySet.Retries) times, $($retrySet.DelaySeconds / 60) min apart (fresh check, lag <= 1 s, 60 s countdown)." -ForegroundColor Yellow }
+    foreach ($c in $toRun) {
+        Write-Host "  - $($c.BGName)  (production '$($c.SourceId)'; the old Blue is identified from AWS after the switchover)" -ForegroundColor White
+    }
+    Write-Host ""
+    foreach ($c in $toRun) { Show-RdsPlannedCommand -Arguments @("rds", "switchover-blue-green-deployment", "--blue-green-deployment-identifier", $c.BGId, "--switchover-timeout", "$timeout") -Label "Switchover command ($($c.BGName))" }
+    # DBA-10: on PROD each production name is typed (one confirmation per deployment, not one for the whole batch)
+    $batchConfirmed = $true
+    if ((Get-ProfileEnvironmentClass) -eq 'PROD') {
+        foreach ($c in $toRun) { if (-not (Confirm-CriticalAction -Action 'PROMOTE' -Resources @($c.SourceId))) { $batchConfirmed = $false; break } }
+    } else {
+        $batchConfirmed = [bool](Confirm-CriticalAction -Action 'PROMOTE' -Resources @($toRun | ForEach-Object { $_.SourceId }))
+    }
+    if (-not $batchConfirmed) {
+        Write-Host "Operation cancelled." -ForegroundColor Yellow
+        Read-Host "Press Enter to menu..." | Out-Null
+        return
+    }
+
+    Show-Header
+    Write-Host "==================================================" -ForegroundColor Cyan
+    Write-Host "  BATCH SWITCHOVER + STOP OLD BLUE - RUNNING" -ForegroundColor Cyan
+    Write-Host "==================================================" -ForegroundColor Cyan
+    Write-Host ""
+
+    Reset-RdsRunbook   # R4: the commands of this batch (dry run) go into its runbook
+    # --- DBA-7 + R2, per deployment right before its switchover: the checks again (new blocking rows stop it),
+    #     then the state file; a deployment without a saved state is not started ---
+    $stateOk = New-Object System.Collections.Generic.List[object]
+    foreach ($c in $toRun) {
+        $fr = Get-BGSwDeploymentFresh -Identifier $c.BGId -Attempts 2 -DelaySeconds 3
+        if (-not $fr.Ok -or $null -eq $fr.Deployment) { $c.SwitchoverError = 'deployment could not be re-read before the switchover - not started'; continue }
+        $rows2 = @(Get-BGSwPreSwitchoverChecks -Deployment $fr.Deployment)
+        $newBlocking = @(Get-BGSwBlockingChecks -Rows $rows2 | Where-Object { $_.Id -ne 'lag' -and @($c.FirstBlockingIds) -notcontains $_.Id })
+        if ($newBlocking.Count -gt 0) {
+            $c.SwitchoverError = 'checks changed since the first look: ' + (@($newBlocking | ForEach-Object { "$($_.Name) $($_.Detail)" }) -join '; ') + ' - not started'
+            continue
+        }
+        if (Save-BGSwSwitchoverState -BGDeploymentId $c.BGId -SourceId $c.SourceId -SourceType $c.SourceType) { $stateOk.Add($c) }
+        else { $c.SwitchoverError = 'state before the switchover could not be saved - not started' }
+    }
+    $toRun = @($stateOk.ToArray())   # not @($list): array conversion of a List fails on this PowerShell
+
+    # --- DBA-10: on PROD the switchovers run ONE AFTER THE OTHER: the next one starts only after this one COMPLETED and its
+    #     verification passed, and the batch stops at the first failure. Elsewhere they start together and are polled together.
+    $sequential = (((Get-ProfileEnvironmentClass) -eq 'PROD') -and (@($toRun).Count -gt 1))
+    $groups = if ($sequential) { @($toRun | ForEach-Object { , @($_) }) } else { , @($toRun) }
+    $stopBatch = $false
+    foreach ($group in $groups) {
+        if ($stopBatch) {
+            foreach ($c in @($group)) { $c.FinalStatus = "NOT STARTED"; $c.SwitchoverError = "an earlier switchover of this batch did not complete (sequential on PROD)" }
+            continue
+        }
+        # --- Kick-off of this group ---
+        foreach ($c in @($group)) {
+            try {
+                Invoke-AWS-WithRetry -Arguments @("rds", "switchover-blue-green-deployment", "--blue-green-deployment-identifier", $c.BGId, "--switchover-timeout", "$timeout", "--profile", $global:AWSProfile) | Out-Null
+                $c.FinalStatus = "IN_PROGRESS"
+                Write-Log "Switchover started for $($c.BGName)" -ForegroundColor Cyan
+            } catch {
+                $c.FinalStatus = "FAILED_TO_START"
+                $c.SwitchoverError = "$($_.Exception.Message)".Trim()
+                Write-Log "Failed to start switchover for $($c.BGName): $($c.SwitchoverError)" -ForegroundColor Red
+            }
+        }
+        Clear-InstanceCache
+        Clear-BGDeploymentsCache
+        if ($global:DryRun) { continue }
+
+        $started = @($group | Where-Object { $_.FinalStatus -eq "IN_PROGRESS" })
+        if ($started.Count -gt 0) {
+            Write-Host ""
+            Write-Host "Polling switchover status for $($started.Count) deployment(s)..." -ForegroundColor Cyan
+            Wait-BGSwSwitchoverCompletion -Items $started -TimeoutSeconds $timeout
+            if ($retrySet.Retries -gt 0) { Invoke-BGSwRollbackRetry -Items $started -TimeoutSeconds $timeout -Retries $retrySet.Retries -DelaySeconds $retrySet.DelaySeconds }
+        }
+        Clear-InstanceCache
+        Clear-BGDeploymentsCache
+
+        # --- Old Blue: identify safely, verify + tag, stop ---
+        $toStop = @($started | Where-Object { $_.FinalStatus -eq "SWITCHOVER_COMPLETED" })
+        foreach ($c in $toStop) {
+            Write-Host ""
+            Write-Host "  $($c.BGName): switchover completed - identifying the old Blue..." -ForegroundColor Cyan
+            $why = $null
+            $old = Resolve-BGOldBlueTarget -BGDeploymentId $c.BGId -PreSwitchoverSourceId $c.SourceId -Quiet -Reason ([ref]$why)
+            if (-not $old) {
+                $c.StopResult = "NOT stopped - old Blue not identified safely: $why"
+                Write-Host "    $($c.StopResult)" -ForegroundColor Yellow
+                continue
+            }
+            $c.OldBlueId = $old.Id
+            $c.OldBlueType = $old.Type
+            $c.Verify = Invoke-BGSwPostSwitchoverVerification -BGDeploymentId $c.BGId -ProductionId $c.SourceId -ProductionType $c.SourceType -ExpectedEngineVersion $c.TargetVersion -OldBlue $old -Compact
+            # W-2: the stop follows the verification result; a failed check leaves this old Blue running
+            if (-not ($c.Verify.ProductionOk -and $c.Verify.VersionOk -ne $false)) {
+                $c.StopResult = "NOT stopped - verification did not pass; old Blue '$($old.Id)' stays running (check production, then stop it by hand)"
+                Write-Host "    $($c.StopResult)" -ForegroundColor Yellow
+                continue
+            }
+            $c.StopResult = Stop-BGSwOldBlue -OldBlue $old
+            Write-Host "    Old Blue '$($old.Id)': $($c.StopResult)" -ForegroundColor Gray
+        }
+        Clear-InstanceCache
+
+        # --- Report the real old Blue state once (stopping takes minutes); R re-checks ---
+        $pendingStops = @($toStop | Where-Object { $_.StopResult -eq "stopping" })
+        while ($pendingStops.Count -gt 0) {
+            Write-Host ""
+            Write-Host "Checking old Blue status..." -ForegroundColor Cyan
+            foreach ($c in $pendingStops) {
+                try {
+                    $d = Get-BGSwResourceDetails -Id $c.OldBlueId -Type $c.OldBlueType
+                    if ($d -and $d.Status) { $c.StopResult = $d.Status }
+                } catch { Write-RdsIgnored $_ }
+                Write-Host "    $($c.OldBlueId): $($c.StopResult)" -ForegroundColor Gray
+            }
+            Write-Host ""
+            $resp = "$(Read-Host "Press R to refresh the status, or Enter to continue")".Trim()
+            if ($resp -ine 'R') { break }
+        }
+        Clear-InstanceCache
+        if ($sequential -and @($group | Where-Object { $_.FinalStatus -ne "SWITCHOVER_COMPLETED" }).Count -gt 0) {
+            $stopBatch = $true
+            Write-Host "  Batch stopped: '$($group[0].BGName)' did not complete - the remaining deployments are NOT started." -ForegroundColor Red
+        }
+    }
+
+    if ($global:DryRun) {
+        Write-Host ""
+        Write-Host "[DRY-RUN] No switchover was started. A real run would poll every 15 s (up to $($timeout + 300) s), then for each" -ForegroundColor Magenta
+        if ($retrySet.Retries -gt 0) { Write-Host "after a rollback by AWS it would retry up to $($retrySet.Retries) times, $($retrySet.DelaySeconds / 60) min apart, and then for each" -ForegroundColor Magenta }
+        Write-Host "completed deployment identify the old Blue from AWS, verify the new production, tag and stop the old Blue." -ForegroundColor Magenta
+        $batchRunbook = Save-RdsRunbook -Title "batch switchover" -Checks @($toRun | ForEach-Object { $_.Checks } | Where-Object { $_ })
+        Write-Host "Runbook written: $batchRunbook" -ForegroundColor Magenta
+        Read-Host "Press Enter to menu..." | Out-Null
+        return
+    }
+    Clear-InstanceCache
+
+    # --- Summary ---
+    Show-Header
+    Write-Host "==================================================" -ForegroundColor Cyan
+    Write-Host "  BATCH SWITCHOVER + STOP OLD BLUE - SUMMARY" -ForegroundColor Cyan
+    Write-Host "==================================================" -ForegroundColor Cyan
+    Write-Host ""
+    foreach ($c in $toRun) {
+        Write-Host "  $($c.BGName)" -ForegroundColor White
+        if ($c.FinalStatus -eq "FAILED_TO_START") {
+            Write-Host "    Switchover: FAILED TO START - $($c.SwitchoverError)" -ForegroundColor Red
+            Write-Host ""
+            continue
+        }
+        $swColor = if ($c.FinalStatus -eq "SWITCHOVER_COMPLETED") { "Green" } else { "Red" }
+        Write-Host "    Switchover: $($c.FinalStatus)" -ForegroundColor $swColor
+        if ($c.StatusDetails -and $c.FinalStatus -ne "SWITCHOVER_COMPLETED") { Write-Host "    Details:    $($c.StatusDetails)" -ForegroundColor Yellow }
+        if ($c.FinalStatus -eq "SWITCHOVER_COMPLETED") {
+            if ($c.Verify) { Write-Host "    Verify:     $($c.Verify.Summary)" -ForegroundColor Gray }
+            $stopColor = if ($c.StopResult -eq "stopped") { "Green" } elseif ($c.StopResult -like "stopping*") { "Yellow" } else { "Red" }
+            $oldName = if ($c.OldBlueId) { $c.OldBlueId } else { "?" }
+            Write-Host "    Old Blue ($oldName): $($c.StopResult)" -ForegroundColor $stopColor
+        } elseif ($c.FinalStatus -in @("STOPPED_WAITING", "TIMED_OUT")) {
+            Write-Host "    AWS continues the switchover - the old Blue was NOT stopped. Follow it in 'Monitor Deployment Status'." -ForegroundColor Yellow
+        }
+        Write-Host ""
+    }
+    $skipped = @($candidates | Where-Object { -not $_.Eligible })
+    if ($skipped.Count -gt 0) {
+        Write-Host "  Skipped (failed pre-check):" -ForegroundColor Yellow
+        foreach ($c in $skipped) { Write-Host "    - $($c.BGName): $($c.FailReason)" -ForegroundColor DarkYellow }
+    }
+    if (@($toStop).Count -gt 0) { Write-BGSwAutoStartReminder }
+
+    # Plain-text, copy-paste-ready lines for client communication (no colours/prefixes)
+    Write-Host ""
+    Write-Host "  --------------------------------------------- (copy below) -----" -ForegroundColor DarkGray
+    foreach ($c in $toRun) {
+        $line = switch ($c.FinalStatus) {
+            "FAILED_TO_START"      { "$($c.BGName) switchover failed to start" }
+            "SWITCHOVER_COMPLETED" { if ($c.OldBlueId) { "$($c.BGName) switchover complete, $($c.OldBlueId) $($c.StopResult)" } else { "$($c.BGName) switchover complete, old Blue $($c.StopResult)" } }
+            "ROLLED_BACK"          { "$($c.BGName) switchover timed out and was rolled back by AWS$(if ($c.Attempts -gt 1) { " ($($c.Attempts) attempts)" }) (production unchanged)" }
+            "TIMED_OUT"            { "$($c.BGName) switchover still in progress (stopped waiting after the time budget)" }
+            "STOPPED_WAITING"      { "$($c.BGName) switchover still in progress (stopped waiting)" }
+            default                { "$($c.BGName) switchover failed (status: $($c.FinalStatus))" }
+        }
+        Write-Host $line
+    }
+    foreach ($c in $skipped) {
+        Write-Host "$($c.BGName) skipped, pre-check failed ($($c.FailReason))"
+    }
+    Write-Host "  ---------------------------------------------------------------" -ForegroundColor DarkGray
+
+    Read-Host "Press Enter to menu..." | Out-Null
+}

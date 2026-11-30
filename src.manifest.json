@@ -1,0 +1,144 @@
+{
+  "parts": [
+    {
+      "name": "00-Header.ps1",
+      "sha256": "91b9d9216d5411ef3dcb33f868b1cc16104c0d47604c099c4f0af19afd6ca757"
+    },
+    {
+      "name": "10-core-base.ps1",
+      "sha256": "7544d3b3def63005afbeb187db954ea1688a8c397913c4f9b524b8b473fd442e"
+    },
+    {
+      "name": "10a-core-base.ps1",
+      "sha256": "49f783f57abd1e23d7e0b3e426dd8fcf4c0aa31602643e6f3f4c9596f9710c19"
+    },
+    {
+      "name": "11-core-data.ps1",
+      "sha256": "0dedfd23b521b655c29ad1398daaefbea1a50f2ef4dd6db66d1f02eb7c271855"
+    },
+    {
+      "name": "20-ui.ps1",
+      "sha256": "4fab1b75854ce7eedabdddd3f322f70d35b10a97d1615456bae6cf53eb718725"
+    },
+    {
+      "name": "20a-ui.ps1",
+      "sha256": "0fa9e7049bb8a0d1728558debf85b2ae94dea6bd645b1cd523bf2822bbc7a7ea"
+    },
+    {
+      "name": "21-notifications.ps1",
+      "sha256": "3183dc5ccaf5a6ef00c784f52f05f455cfe3ab1aa5f9260616750b563f31a4b2"
+    },
+    {
+      "name": "21a-notifications.ps1",
+      "sha256": "41183430b194ea79cb690eb3fc245909f5042c41f86f57439cc3c71f99c730c5"
+    },
+    {
+      "name": "30-session.ps1",
+      "sha256": "458957474fcd848289f7a752a9e7a0823b4597dd91ee6f8613474c24d2107cd2"
+    },
+    {
+      "name": "31-sso-automation.ps1",
+      "sha256": "ab9ed4c8df9bdde0872f5496dbd67d4bf5e33e8bc4c94d0fc5cb866833326a5a"
+    },
+    {
+      "name": "31a-sso-automation.ps1",
+      "sha256": "8b8f25519b4578c9aaf0d5380dc2714c138a0b95362bdab5801fe8951ea43fa5"
+    },
+    {
+      "name": "31b-sso-automation.ps1",
+      "sha256": "20e91fcc231de927f17b3ec79e0f5d21fe63da09c37670266219d39ee71ad7ab"
+    },
+    {
+      "name": "40-ec2-tags-monitor.ps1",
+      "sha256": "250df9cc8f280b11e566e1cadafeef67bb6f1547be2d9cd37949956017502b3d"
+    },
+    {
+      "name": "40a-ec2-tags-monitor.ps1",
+      "sha256": "47d32550dd97e3fc3f93b09732ad034ddecf94ef2c9c80867a5d1302af42c4f9"
+    },
+    {
+      "name": "41-reports.ps1",
+      "sha256": "7c89fb49060fcf3a1ca414b326066a6d6d32e700a1741fc8c2e70437af7198b3"
+    },
+    {
+      "name": "41a-reports.ps1",
+      "sha256": "b8f19dd44913a3be59f6b60a6a18bc90ebdf574f4ef5397b29b2c73f769d6aad"
+    },
+    {
+      "name": "41b-patching-analysis.ps1",
+      "sha256": "f4c84d2a9fdbeb6c25dfa51b10ff3af86937166dde72963d1a2c37ff20dd6ee3"
+    },
+    {
+      "name": "41c-minor-upgrade-sheet.ps1",
+      "sha256": "70d0b549e11105fb898c9523e175179f3e525d88f3aab3286ea4842b71bfa381"
+    },
+    {
+      "name": "41d-minor-sheet-ec2.ps1",
+      "sha256": "afc9be5b9eaaebb0c4cab0c94b23f49f34d2d95148c0ff5254a5710d55205efe"
+    },
+    {
+      "name": "42-instances-ops.ps1",
+      "sha256": "b9942f1f41d6d4c5361e3f71cc4d3e6aae4fb14b344698afb01cad3bb62deebf"
+    },
+    {
+      "name": "42a-instances-ops.ps1",
+      "sha256": "6d52df5bcdc21c6fb1bb67e06ef29dbdb5817fac9962ce27fef0b13b7fb37ae1"
+    },
+    {
+      "name": "43-snapshots.ps1",
+      "sha256": "16f596413e705a0bb37bbc0fab48c5be3c6217476d6b0717ead7888413d48597"
+    },
+    {
+      "name": "43a-snapshots.ps1",
+      "sha256": "1a2d36ca82336f74f6958ac14968d62c3a75265215370559ff1d9b8f7fcc05d6"
+    },
+    {
+      "name": "44-bg-create.ps1",
+      "sha256": "4e9ece2ee6070f2e4c964e8b0a2ad53e0f757d6db83784135e2919fe76ff9103"
+    },
+    {
+      "name": "44a-bg-create.ps1",
+      "sha256": "0c864070610e47dc6efd0c5297ad1221f3c6748cf14e8130df41926dc24011c4"
+    },
+    {
+      "name": "44b-bg-create.ps1",
+      "sha256": "ee89778252901a9c0ac2b8522a383a04fafbf52046b7511b223b8c107ca1fd6e"
+    },
+    {
+      "name": "44c-bg-preflight.ps1",
+      "sha256": "7265a6ab72bdc994e49f1ad903a5076808a211a8ea63fcf531a5d7192d59f182"
+    },
+    {
+      "name": "45-bg-monitor.ps1",
+      "sha256": "1c12c0188f0be4c9d5b8a169922e88f1ad275fe062ab36c46bdc6b4b2a57be9d"
+    },
+    {
+      "name": "45a-bg-checks.ps1",
+      "sha256": "ff9bb941f78005e6dbdfe1cd3b5c75eaf00c0074d879a464ce317598ce89dec8"
+    },
+    {
+      "name": "46-bg-switchover-delete.ps1",
+      "sha256": "fb566e7186bfb09f478f6eb675da0adf31ff4d89c030735cf9d3bd1eedf3c7d3"
+    },
+    {
+      "name": "46a-bg-switchover-delete.ps1",
+      "sha256": "f2192d5466531e2fba200f58da086e1a805cd1e18036da01519b42add4d59ef6"
+    },
+    {
+      "name": "46b-bg-switchover-delete.ps1",
+      "sha256": "2cc2fbdbf2c6f3b3110833ce2226ddd6da49d6aeee3e452f9b5def7b5fec42e0"
+    },
+    {
+      "name": "47-inventory.ps1",
+      "sha256": "3ce078dec96086651001a4cfbb1bcf46f5d9f407228f5c53dd166480e77f773e"
+    },
+    {
+      "name": "90-app.ps1",
+      "sha256": "7506074b6c0255dcf2fd48dc20b07cc78e48e82e323fe612c3eaf0c75ffc01a5"
+    },
+    {
+      "name": "99-Main.ps1",
+      "sha256": "952b06470cb382a72bfee68f2e7ed8e120b581b069f167a2cd3d50fa40b3bfd3"
+    }
+  ]
+}

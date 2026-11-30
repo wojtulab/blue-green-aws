@@ -1,0 +1,96 @@
+﻿SCHEMAT TEKSTU OD KLIENTA - PATCHING ANALYSIS (BG PRE-CHECK)
+=================================================================
+
+Gdzie to wkleić:  RDS Management -> Other Reports -> Patching analysis
+                  -> "Paste customer answer (or path to .txt)"
+Jak:              wklej tekst ze zgłoszenia, zakończ osobną linią  END
+                  (albo wpisz ścieżkę do pliku .txt z tym tekstem).
+Potem:            skrypt pokaże, co zrozumiał, i sprawdzi tekst (walidator).
+
+
+-----------------------------------------------------------------
+1. PRZYKŁAD (tak ma wyglądać tekst)
+-----------------------------------------------------------------
+
+Customer Test (NON-PROD) planned date: 19.10.2026 - confirmed
+Customer Prod (PROD) planned date: 21.10.2026 - confirmed
+
+RDS Oracle 19.0.0.0.ru-2026-07.mrp-2026-07.r1 -> OS Update only
+RDS Mariadb 11.4.12 -> 11.4.13 + OS Update
+RDS Postgres 16.14 -> 16.15
+
+(Ten sam sens, ale tak, jak przychodzi w zgłoszeniu - też działa:
+ numeracja listy, linki markdown, nawiasy i dodatkowe zdania są pomijane.)
+
+1. RDS Oracle 19.0.0.0.ru-2026-07.mrp-2026-07.r1 → OS Update only
+2. RDS Mariadb ([MariaDB](https://endoflife.date/mariadb)) 11.4.12 → 11.4.13 + OS Update
+3. RDS Postgres ( [EOL PostgreSQL](https://endoflife.date/postgresql) ) 16.14 → 16.15
+
+
+-----------------------------------------------------------------
+2. SCHEMAT (co skrypt czyta)
+-----------------------------------------------------------------
+
+Jedna pozycja w jednej linii. Wszystko inne w tekście jest ignorowane.
+
+A) DATA PATCHOWANIA (okno serwisowe), może być kilka linii:
+
+   [etykieta] [(PROD) lub (NON-PROD)] planned date: <data> [- confirmed]
+
+   - (PROD) w linii       = data dla środowiska PROD
+   - (NON-PROD) w linii   = data dla środowiska NONPROD
+   - bez znacznika        = data bez środowiska
+   - jedna jedyna data w tekście dotyczy wszystkiego
+   - data trafia do kolumny "Maintenance Window" dla instancji
+     swojego środowiska (środowisko wynika z nazwy instancji,
+     wzorce: PatchingEnvPatterns w rds_bg_manager.settings.json)
+   - "- confirmed" na końcu = data potwierdzona (bez tego będzie ostrzeżenie)
+
+B) WERSJE, jedna linia na silnik:
+
+   RDS <silnik> <obecna wersja> -> <wersja docelowa>
+   RDS <silnik> <obecna wersja> -> OS Update only
+   RDS <silnik> <obecna wersja> -> <wersja docelowa> + OS Update
+
+   <silnik>            oracle, mariadb, postgres, mysql ... (wielkość liter bez znaczenia)
+   <obecna wersja>     wersja, od której klient zaczyna (porównywana z AWS)
+   -> / strzałka       zwykłe -> albo strzałka Unicode; akceptowane też =>
+   OS Update only      tylko aktualizacja systemu, bez zmiany wersji silnika
+   <docelowa> + OS Update   zmiana wersji silnika i aktualizacja systemu
+
+
+-----------------------------------------------------------------
+3. CO POKAŻE SKRYPT PO WKLEJENIU
+-----------------------------------------------------------------
+
+HOW THE SCRIPT UNDERSTOOD THE TEXT
+             Co skrypt zrozumiał, prostymi słowami:
+             - daty: dla którego środowiska, czy potwierdzona
+             - wersje: dla każdego silnika "obecna -> docelowa" i ile instancji
+               z tego profilu to dotyczy
+             - silniki z profilu, których nie ma w tekście (dostaną TBD)
+Validation   [OK]     tekst zrozumiany, nic podejrzanego
+             [WARN]   zrozumiane, ale podejrzane - sprawdź i zdecyduj:
+                      - brak linii z datą, data niepotwierdzona, data bez dd.mm.yyyy
+                      - wersja "obecna" z tekstu inna niż w AWS
+                      - silnik jest tylko w tekście albo tylko na profilu
+                      - ten sam silnik podany dwa razy (liczy się ostatni)
+                      - wersja docelowa równa obecnej
+             [ERROR]  linia wygląda na dane, ale nie została zrozumiana
+                      (np. brak strzałki, "planned date" bez daty), albo
+                      w tekście nie ma żadnej linii "RDS ..." - skrypt zapyta
+                      "continue anyway? (y/N)"
+
+Menu - czy tekst jest zrozumiany poprawnie?
+  Accept - this is what I meant      - tak, przejdź do analizy
+  Edit the pasted text               - otwiera Notatnik z TYM, CO WKLEIŁEŚ;
+                                       popraw, zapisz, zamknij okno, w skrypcie Enter
+  Edit the normalized text           - to samo, ale z tekstem już w schemacie
+  Paste the text again               - wklej od nowa (koniec linią END)
+  Cancel                             - wróć
+Po każdej poprawce skrypt czyta tekst od nowa i pokazuje zrozumienie jeszcze raz.
+
+Brak danych od klienta? Wybierz "No data yet (list for the request)" -
+dostaniesz listę instancji z aktualnymi wersjami do wysłania w requeście.
+Wersje można też wpisać ręcznie: "Enter target versions manually (per engine)"
+(ta ścieżka nie ma walidatora).
