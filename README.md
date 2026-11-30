@@ -83,7 +83,7 @@ Basic EC2 instance operations: select, start, stop, create/remove snapshots, and
 
 1. **PowerShell 7** (recommended): `winget install --id Microsoft.PowerShell --source winget`, or the `.msi` from the [PowerShell releases page](https://github.com/PowerShell/PowerShell/releases/latest).
 2. **AWS CLI v2** from the [AWS CLI page](https://aws.amazon.com/cli/); check with `aws --version`.
-3. **Download the tool**: the zip from [Releases](https://github.com/wojtulab/blue-green-aws/releases) or **Code → Download ZIP**, and unpack it to a folder, e.g. `C:\Tools\rds-manager\`. Keep the `src\` folder next to `rds_bg_manager.ps1` — the main file loads the parts from there and checks them against `src.manifest.json`.
+3. **Download the tool**: [**one zip with the whole tool**](https://github.com/wojtulab/blue-green-aws/archive/refs/heads/main.zip) (the same as **Code → Download ZIP**), and unpack the contents of its `blue-green-aws-main` folder to a folder, e.g. `C:\Tools\rds-manager\`. Keep the `src\` folder next to `rds_bg_manager.ps1` — the main file loads the parts from there and checks them against `src.manifest.json`.
 4. **Run**: double-click **`rds_bg_manager.bat`**. It unblocks the downloaded files (including `src\*.ps1`), bypasses the execution policy for this run and starts PowerShell 7, or Windows PowerShell 5.1 when 7 is not installed.
 
 Manual start: `pwsh -ExecutionPolicy Bypass -File .\rds_bg_manager.ps1` (unblock first: `Get-ChildItem -Recurse *.ps1 | Unblock-File`).
@@ -96,7 +96,7 @@ At startup the tool checks whether a newer version is published (10 s timeout) a
 
 1. Close the tool.
 2. **Delete the old `src\` folder** — the tool refuses to start when `src\` holds a part not listed in `src.manifest.json`.
-3. Unpack the new zip over the folder.
+3. Download the [new zip](https://github.com/wojtulab/blue-green-aws/archive/refs/heads/main.zip), open its `blue-green-aws-main` folder and copy **its contents** over your folder (not the `blue-green-aws-main` folder itself).
 
 Your `rds_bg_manager.settings.json`, `clients\`, `logs\`, `reports\` and `sqlbuilds.json` stay untouched.
 
@@ -193,7 +193,7 @@ Choices made in the **Settings** menu are saved in `rds_bg_manager.settings.json
 Works for the client chosen in **Settings → Minor upgrade sheet client**.
 
 1. Put the client's instance list in `clients\<SSO session name>.tsv` — one instance per line, tab-separated: `DBInstanceID`, `ENV` (`prod`/`nonprod`), `Type`, `Client`, `Engine` (optional further columns up to 12; cells pasted from Excel work). If the file is missing, the tool writes `clients\_EXAMPLE.tsv`.
-2. The tool scans every AWS profile of the client in the chosen regions (Enter = `eu-west-1` + `eu-west-3`) and looks up instances it did not find in the other European regions.
+2. The tool scans every AWS profile of the client in the chosen regions (Enter = the region of the current session, any other text = choose from a list) and looks up instances it did not find in the other European regions.
 3. Target = the highest valid upgrade target that is **not** a major version upgrade.
 4. Output: `reports\MinorUpgrade_<client>_<time>.xlsx` with a proposed patching date — nonprod next week at 12:00, prod a week later at 20:00, Monday–Thursday (Friday as spare), at most *N* servers per day (Settings).
 

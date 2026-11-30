@@ -1,4 +1,4 @@
-﻿# VERSION: 2026.11.26.27
+﻿# VERSION: 2026.11.30.29
 <#
 .SYNOPSIS
     AWS RDS Blue/Green Deployment Manager
@@ -477,4 +477,4 @@
 # Running version, in code: the entry script is a loader without a '# VERSION:' header, so the update
 # check cannot read it from a file. Must stay equal to the '# VERSION:' line at the top of this part
 # (tests/Core.Tests.ps1 asserts it).
-$script:ToolVersion = '2026.11.26.27'
+$script:ToolVersion = '2026.11.30.29'
