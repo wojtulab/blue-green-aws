@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "526367c5211c09ff6251fab13375e5a46163216d7098ce62423cb55e3f85098c"
+      "sha256": "16c6cc77bb1acee2374eb6ce7734c1c57502890a8c52d1f620f6ce8f2ee09e80"
     },
     {
       "name": "10-core-base.ps1",
