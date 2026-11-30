@@ -22,7 +22,8 @@ $script:AwsRegionNames = [ordered]@{
     'sa-east-1' = 'Sao Paulo'; 'me-central-1' = 'UAE'; 'il-central-1' = 'Tel Aviv'; 'af-south-1' = 'Cape Town'; 'ap-south-1' = 'Mumbai'
     'ap-northeast-1' = 'Tokyo'; 'ap-northeast-2' = 'Seoul'; 'ap-southeast-1' = 'Singapore'; 'ap-southeast-2' = 'Sydney'
 }
-$script:MinorSheetFallbackRegion = 'eu-west-1'   # only when the session has no region at all
+# Both on purpose (30.11): with one region the missing instances start the slow widening over all the other ones.
+$script:MinorSheetDefaultRegions = @('eu-west-1', 'eu-west-3')
 
 function Format-AwsRegionLabel {
     param([string]$Region)
@@ -37,10 +38,9 @@ function Get-MinorSheetWideRegions {
 }
 
 function Read-MinorSheetRegions {
-    # Enter = the region of this session; any other text = a tick list with city names. $null = cancelled.
-    $def = @("$(Get-EffectiveRegion)".Trim())
-    if (-not $def[0]) { $def = @($script:MinorSheetFallbackRegion) }
-    $ans = "$(Read-Host "Region to scan: $(Format-AwsRegionLabel $def[0]) (Enter = this one, any other text, e.g. NO = choose from a list)")".Trim()
+    # Enter = the default regions; any other text = a tick list with city names. $null = cancelled.
+    $def = $script:MinorSheetDefaultRegions
+    $ans = "$(Read-Host "Regions to scan: $(@($def | ForEach-Object { Format-AwsRegionLabel $_ }) -join ', ') (Enter = these, any other text, e.g. NO = choose from a list)")".Trim()
     if (-not $ans) { return , [string[]]$def }
     $codes = @($script:AwsRegionNames.Keys)
     $opts = @($codes | ForEach-Object { '{0,-16} {1}' -f $_, $script:AwsRegionNames[$_] })

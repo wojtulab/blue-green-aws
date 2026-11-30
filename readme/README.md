@@ -97,7 +97,7 @@ At startup the tool checks whether a newer version is published (10 s timeout) a
 1. Close the tool.
 2. **Delete the old `src\` folder** — the tool refuses to start when `src\` holds a part not listed in `src.manifest.json`.
 3. Download the [new zip](https://github.com/wojtulab/blue-green-aws/archive/refs/heads/main.zip), open its `blue-green-aws-main` folder and copy **its contents** over your folder (not the `blue-green-aws-main` folder itself).
-4. Start with **`START_HERE.bat`**. An old `rds_bg_manager.bat` (its previous name) can be deleted.
+4. Start with **`START_HERE.bat`**. Old files in the main folder can be deleted: `rds_bg_manager.bat` (now `START_HERE.bat`), `README.md`, `schema_patching_bg.txt` and `create_sqlserver_login.sql` (now in `readme\`).
 
 Your `rds_bg_manager.settings.json`, `clients\`, `logs\`, `reports\` and `sqlbuilds.json` stay untouched.
 
@@ -194,7 +194,7 @@ Choices made in the **Settings** menu are saved in `rds_bg_manager.settings.json
 Works for the client chosen in **Settings → Minor upgrade sheet client**.
 
 1. Put the client's instance list in `clients\<SSO session name>.tsv` — one instance per line, tab-separated: `DBInstanceID`, `ENV` (`prod`/`nonprod`), `Type`, `Client`, `Engine` (optional further columns up to 12; cells pasted from Excel work). If the file is missing, the tool writes `clients\_EXAMPLE.tsv`.
-2. The tool scans every AWS profile of the client in the chosen regions (Enter = the region of the current session, any other text = choose from a list) and looks up instances it did not find in the other European regions.
+2. The tool scans every AWS profile of the client in the chosen regions (Enter = `eu-west-1` + `eu-west-3`, any other text = choose from a list) and looks up instances it did not find in the other European regions.
 3. Target = the highest valid upgrade target that is **not** a major version upgrade.
 4. Output: `reports\MinorUpgrade_<client>_<time>.xlsx` with a proposed patching date — nonprod next week at 12:00, prod a week later at 20:00, Monday–Thursday (Friday as spare), at most *N* servers per day (Settings).
 
@@ -212,20 +212,21 @@ SQL Server version and CU check against the dbatools build list — no AWS, Powe
 .\Check-SqlVersions.ps1 -Local                 # on the server itself (RDP): registry, no login, TSV for Excel
 ```
 
-Server list line: `name<TAB>ip<TAB>domain` (ip and domain optional; name may carry `\instance` or `,port`). Create the minimal login with `create_sqlserver_login.sql` (CONNECT SQL only). Output: `sql_versions_report.csv` and a console table (Product, Build, CU, LatestCU, CUsBehind, SupportedUntil, Status).
+Server list line: `name<TAB>ip<TAB>domain` (ip and domain optional; name may carry `\instance` or `,port`). Create the minimal login with `readme\create_sqlserver_login.sql` (CONNECT SQL only). Output: `sql_versions_report.csv` and a console table (Product, Build, CU, LatestCU, CUsBehind, SupportedUntil, Status).
 
 ---
 
 ## Files
 
 ```
-START_HERE.bat              Windows launcher (unblock, bypass policy, prefers pwsh)
+START_HERE.bat                  Windows launcher (unblock, bypass policy, prefers pwsh)
 rds_bg_manager.ps1              Main file: checks src\ against src.manifest.json and loads it
 src\*.ps1, src.manifest.json    The tool's code, in parts
 rds_bg_manager.config.psd1      Configuration
 Check-SqlVersions.ps1           Standalone SQL Server version check
-create_sqlserver_login.sql      Minimal login for Check-SqlVersions.ps1
-schema_patching_bg.txt          Input format for BG Patching Analysis
+readme\README.md                This file
+readme\create_sqlserver_login.sql  Minimal login for Check-SqlVersions.ps1
+readme\schema_patching_bg.txt   Input format for BG Patching Analysis
 
 Created by the tool:
 rds_bg_manager.settings.json    Settings menu choices
