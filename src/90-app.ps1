@@ -717,7 +717,8 @@ function Start-UpdateCheckJob {
         param($Url, $Current)
         try {
             $resp = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 8 -MaximumRedirection 3
-            $content = [string]$resp.Content
+            # a UTF-8 BOM stays at the start of the text (U+FEFF, or its three bytes read as Latin-1) and would hide '# VERSION:'
+            $content = ([string]$resp.Content).TrimStart([char]0xFEFF, [char]0xEF, [char]0xBB, [char]0xBF)
             if ($content.Length -gt 2MB) { return $null }   # SEC2-15..22: a version header is small; a large answer is not read
             if ($content -match '(?m)^#\s*VERSION:\s*(\d+\.\d+\.\d+\.\d+)') {
                 $remote = $Matches[1]

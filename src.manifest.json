@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "16c6cc77bb1acee2374eb6ce7734c1c57502890a8c52d1f620f6ce8f2ee09e80"
+      "sha256": "7d80fc0f807468c573e9ad4bfb89aff91d009f272ddc30dbab5779da5c3d5c01"
     },
     {
       "name": "10-core-base.ps1",
@@ -70,7 +70,7 @@
     },
     {
       "name": "41c-minor-upgrade-sheet.ps1",
-      "sha256": "e70ae9a89a907685539cf874abf192f0f223b9e2ce63f54e3b57c6d14728c81e"
+      "sha256": "2df8104232f428d3e39a6354c761ee8d06f1ac089cd8851b43c7415a9e6f8ac8"
     },
     {
       "name": "41d-minor-sheet-ec2.ps1",
@@ -134,7 +134,7 @@
     },
     {
       "name": "90-app.ps1",
-      "sha256": "7506074b6c0255dcf2fd48dc20b07cc78e48e82e323fe612c3eaf0c75ffc01a5"
+      "sha256": "42d7ea333b6c7f84412a78b67e581c900bf451f84424a5e4bf60a3aaae9ba396"
     },
     {
       "name": "99-Main.ps1",

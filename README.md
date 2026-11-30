@@ -84,7 +84,7 @@ Basic EC2 instance operations: select, start, stop, create/remove snapshots, and
 1. **PowerShell 7** (recommended): `winget install --id Microsoft.PowerShell --source winget`, or the `.msi` from the [PowerShell releases page](https://github.com/PowerShell/PowerShell/releases/latest).
 2. **AWS CLI v2** from the [AWS CLI page](https://aws.amazon.com/cli/); check with `aws --version`.
 3. **Download the tool**: [**one zip with the whole tool**](https://github.com/wojtulab/blue-green-aws/archive/refs/heads/main.zip) (the same as **Code → Download ZIP**), and unpack the contents of its `blue-green-aws-main` folder to a folder, e.g. `C:\Tools\rds-manager\`. Keep the `src\` folder next to `rds_bg_manager.ps1` — the main file loads the parts from there and checks them against `src.manifest.json`.
-4. **Run**: double-click **`rds_bg_manager.bat`**. It unblocks the downloaded files (including `src\*.ps1`), bypasses the execution policy for this run and starts PowerShell 7, or Windows PowerShell 5.1 when 7 is not installed.
+4. **Run**: double-click **`START_HERE.bat`**. It unblocks the downloaded files (including `src\*.ps1`), bypasses the execution policy for this run and starts PowerShell 7, or Windows PowerShell 5.1 when 7 is not installed.
 
 Manual start: `pwsh -ExecutionPolicy Bypass -File .\rds_bg_manager.ps1` (unblock first: `Get-ChildItem -Recurse *.ps1 | Unblock-File`).
 
@@ -97,6 +97,7 @@ At startup the tool checks whether a newer version is published (10 s timeout) a
 1. Close the tool.
 2. **Delete the old `src\` folder** — the tool refuses to start when `src\` holds a part not listed in `src.manifest.json`.
 3. Download the [new zip](https://github.com/wojtulab/blue-green-aws/archive/refs/heads/main.zip), open its `blue-green-aws-main` folder and copy **its contents** over your folder (not the `blue-green-aws-main` folder itself).
+4. Start with **`START_HERE.bat`**. An old `rds_bg_manager.bat` (its previous name) can be deleted.
 
 Your `rds_bg_manager.settings.json`, `clients\`, `logs\`, `reports\` and `sqlbuilds.json` stay untouched.
 
@@ -218,7 +219,7 @@ Server list line: `name<TAB>ip<TAB>domain` (ip and domain optional; name may car
 ## Files
 
 ```
-rds_bg_manager.bat              Windows launcher (unblock, bypass policy, prefers pwsh)
+START_HERE.bat              Windows launcher (unblock, bypass policy, prefers pwsh)
 rds_bg_manager.ps1              Main file: checks src\ against src.manifest.json and loads it
 src\*.ps1, src.manifest.json    The tool's code, in parts
 rds_bg_manager.config.psd1      Configuration

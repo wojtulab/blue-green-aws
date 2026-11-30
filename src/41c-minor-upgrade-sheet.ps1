@@ -1,7 +1,7 @@
 ﻿# --- MINOR UPGRADE SHEET: current engine version and the highest available MINOR upgrade for the instances listed
 # in clients\<client>.tsv (customer data - the file is local and never committed). Output: an .xlsx whose columns
 # match the customer's tracking sheet, so the rows can be copied into it. Read-only for RDS (describe calls only);
-# 'sur EC2' rows (SQL Server on EC2) are read through SSM Run Command after a y/N question (part 41d). ---
+# 'sur EC2' rows (SQL Server on EC2) are read through SSM Run Command, without a question (part 41d). ---
 
 $script:MinorSheetHeaders = @(
     'DBInstanceID', 'ENV', 'Type BDD', 'Client', 'Engine', 'EngineVersion', 'Service Level', 'Admin BDD',
@@ -88,7 +88,7 @@ function Write-MinorSheetExample {
             "# One instance per line, columns separated by a TAB (paste cells from Excel): DBInstanceID, ENV, Type BDD, Client, Engine.",
             "# Columns F-L are optional (up to 12 as in the customer's sheet): F is replaced from AWS, G-J are copied as they are,",
             "# K/L are copied too, except the one the tool fills (K for nonprod, L for prod). A file with only A-E works.",
-            "# ENV = prod or nonprod. Lines starting with # and empty lines are ignored; a header line is optional; rows with Type 'sur EC2' are SQL Server on EC2 (read through SSM, asked first).",
+            "# ENV = prod or nonprod. Lines starting with # and empty lines are ignored; a header line is optional; rows with Type 'sur EC2' are SQL Server on EC2 (read through SSM).",
             "DBInstanceID${t}ENV${t}Type BDD${t}Client${t}Engine",
             "erp-qual${t}nonprod${t}RDS${t}CLIENT-NONPROD${t}oracle-se2",
             "erp-prod${t}prod${t}RDS${t}CLIENT-PROD${t}oracle-se2",
@@ -443,7 +443,7 @@ function Show-MinorUpgradeSheetCore {
         return
     }
     Write-Host "Reference: $(@($ref.Rows).Count) instance(s) from $refPath" -ForegroundColor Gray
-    if ($ref.Ec2Count) { Write-Host "  $($ref.Ec2Count) row(s) of type EC2: SQL Server read through SSM after the RDS scan (asked first)." -ForegroundColor Gray }
+    if ($ref.Ec2Count) { Write-Host "  $($ref.Ec2Count) row(s) of type EC2: SQL Server read through SSM after the RDS scan." -ForegroundColor Gray }
 
     $configData = if ($global:AWSConfigDataCache) { $global:AWSConfigDataCache } else { Get-AWSConfigData }
     $profiles = @($configData.Sessions[$client] | Sort-Object)
@@ -628,8 +628,11 @@ function Show-MinorUpgradeSheetCore {
         Write-Host ""
         Write-Host "  Saved: $out" -ForegroundColor Green
         Write-Log "Minor upgrade sheet written: $out ($($rows.Count) rows, $($found.Count) found, $($scanErrors.Count) errors)" -ForegroundColor Gray
+        # the scan takes minutes: sound + toast (Notification settings switch them off)
+        Send-BGNotification -Title 'Minor upgrade sheet ready' -Message "$name - $($found.Count) of $($rows.Count) found" -Status 'AVAILABLE' -Async
     } catch {
         Write-Host "  Cannot write the file: $($_.Exception.Message)" -ForegroundColor Red
+        Send-BGNotification -Title 'Minor upgrade sheet NOT saved' -Message "$($_.Exception.Message)" -Status 'FAILED' -Async
     }
     Read-Host "Press Enter to menu..." | Out-Null
 }

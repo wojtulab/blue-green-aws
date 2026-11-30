@@ -1,7 +1,7 @@
 ﻿<#
     Entry point of the AWS RDS Blue/Green Deployment Manager.
     This file only loads the parts in src\ (ordinal order: 00-Header first, 99-Main last) - all the
-    code lives there, one area per file. Start it with rds_bg_manager.bat or 'pwsh .\rds_bg_manager.ps1'.
+    code lives there, one area per file. Start it with START_HERE.bat or 'pwsh .\rds_bg_manager.ps1'.
     The parts must match src.manifest.json (SEC2-10): run 'pwsh .\dev\build.ps1 -Manifest' after every change
     in src\. A part that is missing, extra or altered stops the start. Updating a release: replace the WHOLE
     src\ folder and src.manifest.json together, never merge into them.
