@@ -82,6 +82,7 @@
         Write-Host "          DevTools targets seen:" -ForegroundColor DarkGray
         foreach ($line in @(Get-SsoTargetsSummary -Port $Port)) { Write-Host $line -ForegroundColor DarkGray }
         Write-Log ("SSO automation: no attachable tab on CDP port " + $Port + " - targets: " + ((@(Get-SsoTargetsSummary -Port $Port) | ForEach-Object { $_.Trim() }) -join ' | ')) -NoConsole
+        $proc = Resolve-SsoBrowserProcess -Process $proc -ProfileId $uniqueId
         try { if ($proc -and -not $proc.HasExited) { $proc.Kill() } } catch { Write-RdsIgnored $_ }
         try { Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue } catch { Write-RdsIgnored $_ }
         return $false
@@ -100,6 +101,7 @@
     $otpTries = 0
     $reconnectShown = $false
     $loginSucceeded = $false
+    $passkey = @{}   # state of Invoke-SsoPasskeyStep
 
     # Injected first into every script: nothing is read or typed outside https on an allowed host.
     $hostsJson = ConvertTo-Json -InputObject @($AllowedHosts | ForEach-Object { "$_".Trim().ToLower() } | Where-Object { $_ }) -Compress
@@ -130,6 +132,7 @@
 
     try {
         while (([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $startTime) -lt $maxSeconds) {
+            $proc = Resolve-SsoBrowserProcess -Process $proc -ProfileId $uniqueId
             if ($proc -and $proc.HasExited) {
                 Write-Host "  [CDP] Browser window was closed." -ForegroundColor Yellow
                 break
@@ -140,6 +143,12 @@
                     break
                 }
             } catch { Write-RdsIgnored $_ }
+
+            # Passkey window of Windows: pick the line chosen in Settings; a touch or a QR scan needs more than the 90 s (once)
+            if ((Invoke-SsoPasskeyStep -State $passkey -AllowedHosts $AllowedHosts) -and -not $passkey.Extended) {
+                $passkey.Extended = $true
+                $maxSeconds += 180
+            }
 
             # Refusing to type on the same page over and over gets nowhere: hand the window to the user.
             if ($script:SsoBlockedCount -ge 4) {

@@ -34,7 +34,7 @@ $Global:Config = @{
 if (Test-Path -LiteralPath $ConfigPath) {
     # SEC2-9: data only. Import-PowerShellDataFile refuses commands and assignments, so a config file cannot run code.
     $validKeys = @('WindowTitle', 'UpdateUrl', 'RepoUrl', 'LogFileFormat', 'LogRetentionDays', 'AuditRetentionDays',
-                   'SsoAutomation', 'SsoAllowedHosts', 'SsoBrowser', 'WindowMode', 'ProtectionWindowHours')
+                   'SsoAutomation', 'SsoAllowedHosts', 'SsoBrowser', 'SsoPasskey', 'WindowMode', 'ProtectionWindowHours')
     try {
         $LoadedConfig = Import-PowerShellDataFile -LiteralPath $ConfigPath
         foreach ($key in @($LoadedConfig.Keys)) {
@@ -64,7 +64,7 @@ function Import-UserSettings {
     if (Test-Path $Path) {
         try {
             $s = Get-Content -Path $Path -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($k in 'SsoAutomation', 'SsoBrowser', 'WindowMode', 'MaxPatchPerDay') {
+            foreach ($k in 'SsoAutomation', 'SsoBrowser', 'SsoPasskey', 'WindowMode', 'MaxPatchPerDay') {
                 if ($null -ne $s.$k) { $Global:Config[$k] = $s.$k }
             }
             # Array key: @() also normalizes a single value, which ConvertTo-Json in 5.1 can write as a bare string
@@ -112,7 +112,7 @@ function Save-UserSettings {
         # SsoKeePassHints, SnagviewMap and PatchingEnvPatterns are written back as well - without them, saving any setting would drop what the user keeps here.
         [ordered]@{
             SsoAutomation   = [bool]$Global:Config.SsoAutomation
-            SsoBrowser      = "$($Global:Config.SsoBrowser)"
+            SsoBrowser      = "$($Global:Config.SsoBrowser)"; SsoPasskey = "$($Global:Config.SsoPasskey)"   # SsoPasskey is checked when used (Get-SsoPasskeyChoice)
             WindowMode      = "$($Global:Config.WindowMode)"
             SsoKeePassHints = [string[]]@($Global:Config.SsoKeePassHints)
             PatchingClient  = "$($Global:Config.PatchingClient)"

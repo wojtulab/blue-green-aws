@@ -156,7 +156,10 @@ type = rw
 | `RepoUrl` | Page opened in the browser when a newer version is out (must be `https://`) |
 | `LogFileFormat` | Log file name pattern (`{0}` = date) |
 | `SsoAllowedHosts` | Extra login hosts the optional SSO automation may type credentials into (e.g. a company ADFS page) |
+| `SsoPasskey` | Windows passkey window during the optional SSO automation: `Manual` (default, you pick), `SecurityKey` or `Phone` (QR code); also in Settings |
 | `ProtectionWindowHours` | Hours after a switchover during which deleting the old Blue needs its name typed (default 24) |
+
+**Passkey window.** With `SecurityKey` or `Phone` the SSO automation picks that line in the Windows Security window; touching the key, its PIN and scanning the QR code stay with you. Windows updates since January 2026 ([KB5080542](https://support.microsoft.com/en-us/topic/new-behavior-restricting-certain-applications-to-autofill-credentials-introduced-by-the-windows-january-2026-security-update-29c0bc94-2588-41f9-8534-f058aa5214d5)) accept this only from programs **run as administrator**, which Microsoft describes as a temporary mitigation for tightly controlled environments. The tool never elevates itself; without those rights it asks you to pick. If you do run it as administrator, use the same Windows account, keep the tool folder writable by administrators only, and check your company policy first. Supported Windows display languages: English, Polish, French.
 
 Choices made in the **Settings** menu are saved in `rds_bg_manager.settings.json` (created by the tool; contains no secrets — it is not part of this repo).
 

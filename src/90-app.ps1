@@ -212,6 +212,7 @@ function Show-SettingsMenu {
         $options = @(
             "SSO login: $ssoText",
             "SSO automation browser: $($c.SsoBrowser)",
+            "SSO passkey window: $(Get-SsoPasskeyLabel)",
             "Window at start: $($c.WindowMode)",
             "BG patching analysis client: $(if ($c.PatchingClient) { $c.PatchingClient } else { '(not set - report locked)' })",
             "Minor upgrade sheet client: $(if ($c.MinorSheetClient) { $c.MinorSheetClient } else { '(not set - report locked)' })",
@@ -223,18 +224,19 @@ function Show-SettingsMenu {
         switch ($idx) {
             0 { $c.SsoAutomation = -not [bool]$c.SsoAutomation }
             1 { $c.SsoBrowser = if ($c.SsoBrowser -eq 'Chrome') { 'Edge' } else { 'Chrome' } }
-            2 {
+            2 { $c.SsoPasskey = switch (Get-SsoPasskeyChoice) { 'Manual' { 'SecurityKey' } 'SecurityKey' { 'Phone' } default { 'Manual' } } }
+            3 {
                 $c.WindowMode = if ($c.WindowMode -eq 'Maximized') { 'Normal' } else { 'Maximized' }
                 Invoke-ConsoleWindowMode -Restore
             }
-            3 { Select-ClientSetting -Key 'PatchingClient' -Title 'BG patching analysis'; continue }
-            4 { Select-ClientSetting -Key 'MinorSheetClient' -Title 'Minor upgrade sheet'; continue }
-            5 { $n = "$(Read-Host "Max servers patched per day (1-50, now $(Get-MinorSheetMaxPerDay))")".Trim() -as [int]; if ($n -ge 1 -and $n -le 50) { $c.MaxPatchPerDay = $n } else { continue } }
-            6 { Edit-AWSConfigFile; continue }
+            4 { Select-ClientSetting -Key 'PatchingClient' -Title 'BG patching analysis'; continue }
+            5 { Select-ClientSetting -Key 'MinorSheetClient' -Title 'Minor upgrade sheet'; continue }
+            6 { $n = "$(Read-Host "Max servers patched per day (1-50, now $(Get-MinorSheetMaxPerDay))")".Trim() -as [int]; if ($n -ge 1 -and $n -le 50) { $c.MaxPatchPerDay = $n } else { continue } }
+            7 { Edit-AWSConfigFile; continue }
             default { return }
         }
         [void](Save-UserSettings)
-        Write-Log "Settings changed: SsoAutomation=$($c.SsoAutomation); SsoBrowser=$($c.SsoBrowser); WindowMode=$($c.WindowMode)" -ForegroundColor Gray
+        Write-Log "Settings changed: SsoAutomation=$($c.SsoAutomation); SsoBrowser=$($c.SsoBrowser); SsoPasskey=$(Get-SsoPasskeyChoice); WindowMode=$($c.WindowMode)" -ForegroundColor Gray
     }
 }
 
