@@ -1,4 +1,10 @@
-﻿function Start-SSOAutomation {
+﻿function Test-KeePassHttpUp {
+    # $true = something listens on the KeePassHttp port (KeePass runs, its database is open)
+    $tcp = [System.Net.Sockets.TcpClient]::new()
+    try { return ($tcp.ConnectAsync("127.0.0.1", 19455).Wait(500) -and $tcp.Connected) } catch { Write-RdsIgnored $_; return $false } finally { $tcp.Dispose() }
+}
+
+function Start-SSOAutomation {
     # Hands-free SSO login (Config.SsoAutomation): KeePassHttp entry -> Chrome/Edge driven over DevTools. Asks nothing.
     # $false = could not start (the caller opens the link in the default browser instead).
     param([string]$Url, [string]$ProfileName, [switch]$KeepOpen)
@@ -7,10 +13,7 @@
             Write-Log "SSO automation: Chrome/Edge not found." -ForegroundColor Yellow
             return $false
         }
-        $kphUp = $false
-        $tcp = [System.Net.Sockets.TcpClient]::new()
-        try { $kphUp = $tcp.ConnectAsync("127.0.0.1", 19455).Wait(500) -and $tcp.Connected } catch { Write-RdsIgnored $_ } finally { $tcp.Dispose() }
-        if (-not $kphUp) {
+        if (-not (Test-KeePassHttpUp)) {
             Write-Log "SSO automation: KeePassHttp does not answer on 127.0.0.1:19455 (KeePass closed or locked)." -ForegroundColor Yellow
             return $false
         }

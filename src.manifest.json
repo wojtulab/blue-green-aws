@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "a66db87bd46a41e9de1b7317826bb827c0978c1f6024ec994d12bde7636f9539"
+      "sha256": "cf706997f210fc4225b8316e91e6dfd3e20383103fbb0ab86eda84fe2512cbf3"
     },
     {
       "name": "10-core-base.ps1",
@@ -42,7 +42,7 @@
     },
     {
       "name": "31a-sso-automation.ps1",
-      "sha256": "8b8f25519b4578c9aaf0d5380dc2714c138a0b95362bdab5801fe8951ea43fa5"
+      "sha256": "ddcc145a71c476372cb31e92f887b9f546b1171a6b58534c56bf20b836545b2e"
     },
     {
       "name": "31b-sso-automation.ps1",
@@ -138,7 +138,11 @@
     },
     {
       "name": "90-app.ps1",
-      "sha256": "a14ee48545befa4dd3fb6c85c13fdf11d9e624a674806991507eb98a05c1c80e"
+      "sha256": "b162d14ea8d6505cd051936c9ee23db5d82f9404da24f1594086645ba49b2f9b"
+    },
+    {
+      "name": "90a-programs.ps1",
+      "sha256": "ca13c1cd3d882eb8238b74801284afcf9a4c208c5e87852cd617a1e64393c4e9"
     },
     {
       "name": "99-Main.ps1",

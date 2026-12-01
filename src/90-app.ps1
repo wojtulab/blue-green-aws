@@ -218,6 +218,7 @@ function Show-SettingsMenu {
             "Minor upgrade sheet client: $(if ($c.MinorSheetClient) { $c.MinorSheetClient } else { '(not set - report locked)' })",
             "Patching plan (minor upgrade sheet): max servers per day: $(Get-MinorSheetMaxPerDay)",
             "Edit AWS config file ($(Get-AWSConfigFilePath))",
+            "Required programs (show / install: AWS CLI, PowerShell 7, ...)",
             "Sign out of AWS (clear the saved SSO sign-ins of all clients)",
             "Back"
         )
@@ -234,7 +235,8 @@ function Show-SettingsMenu {
             5 { Select-ClientSetting -Key 'MinorSheetClient' -Title 'Minor upgrade sheet'; continue }
             6 { $n = "$(Read-Host "Max servers patched per day (1-50, now $(Get-MinorSheetMaxPerDay))")".Trim() -as [int]; if ($n -ge 1 -and $n -le 50) { $c.MaxPatchPerDay = $n } else { continue } }
             7 { Edit-AWSConfigFile; continue }
-            8 { if (Clear-AwsSignInCache) { $global:RestartSessionSelection = $true; return }; continue }
+            8 { Show-RequiredPrograms; continue }
+            9 { if (Clear-AwsSignInCache) { $global:RestartSessionSelection = $true; return }; continue }
             default { return }
         }
         [void](Save-UserSettings)
@@ -651,66 +653,6 @@ function Write-StartupAwsConfigStatus {
     }
 }
 
-function Test-StartupDependencies {
-    $critical = $true
-    Write-Host ""
-    Write-Host "  Dependency check" -ForegroundColor Cyan
-    Write-Host "  ----------------" -ForegroundColor DarkGray
-
-    # PowerShell ISE check
-    if ($psISE) {
-        Write-Host "  [!!] PowerShell ISE is not supported (interactive TUI requires a standard console)." -ForegroundColor Red
-        Write-Host "       Please run this script in Windows Terminal or PowerShell (pwsh.exe / powershell.exe)." -ForegroundColor Yellow
-        return $false
-    }
-
-    # Console input redirected check
-    try {
-        if ([Console]::IsInputRedirected) {
-            Write-Host "  [!!] Console input is redirected. An interactive terminal is required." -ForegroundColor Red
-            return $false
-        }
-    } catch { Write-RdsIgnored $_ }
-
-    # PowerShell version
-    $psVer = $PSVersionTable.PSVersion
-    if ($psVer.Major -ge 7) {
-        Write-Host "  [OK] PowerShell $($psVer.ToString())" -ForegroundColor Green
-    } elseif ($psVer.Major -ge 5) {
-        Write-Host "  [OK] PowerShell $($psVer.ToString())  (upgrade to PS 7 recommended for parallel execution)" -ForegroundColor Yellow
-        Write-Host "       winget install --id Microsoft.PowerShell --source winget" -ForegroundColor DarkGray
-    } else {
-        Write-Host "  [!!] PowerShell $($psVer.ToString()) is not supported — please upgrade to 5.1 or 7+." -ForegroundColor Red
-        $critical = $false
-    }
-
-    # AWS CLI
-    try {
-        $awsVerRaw = & aws --version 2>&1
-        $awsVerStr = "$awsVerRaw"
-        if ($awsVerStr -match "aws-cli/(\d+)") {
-            if ([int]$matches[1] -ge 2) {
-                $shortVer = ($awsVerStr -split ' ')[0]
-                Write-Host "  [OK] $shortVer" -ForegroundColor Green
-            } else {
-                Write-Host "  [!!] AWS CLI v1 detected — v2 is required." -ForegroundColor Red
-                Write-Host "       winget install --id Amazon.AWSCLI --source winget" -ForegroundColor DarkGray
-                $critical = $false
-            }
-        } else {
-            Write-Host "  [OK] AWS CLI found" -ForegroundColor Green
-        }
-    } catch {
-        Write-Host "  [!!] AWS CLI not found — install AWS CLI v2 to continue." -ForegroundColor Red
-        Write-Host "       winget install --id Amazon.AWSCLI --source winget" -ForegroundColor DarkGray
-        $critical = $false
-    }
-
-    Write-StartupAwsConfigStatus
-
-    Write-Host ""
-    return $critical
-}
 # --- INITIALIZATION ---
 
 function Start-UpdateCheckJob {
