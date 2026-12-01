@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "c9a0d5fcb39198a833d78494d154c17e5c9cbd5760e527d4fb87cf409a9eff8e"
+      "sha256": "de78c1a23ba5f89ced53b6cd92518e3225ed594d0e12d4b3d32107693a2af482"
     },
     {
       "name": "10-core-base.ps1",
@@ -18,11 +18,11 @@
     },
     {
       "name": "20-ui.ps1",
-      "sha256": "4fab1b75854ce7eedabdddd3f322f70d35b10a97d1615456bae6cf53eb718725"
+      "sha256": "28e150aab7945e294d58262b24c2095185f975f994449c6590c0ebe61ffeed4b"
     },
     {
       "name": "20a-ui.ps1",
-      "sha256": "0fa9e7049bb8a0d1728558debf85b2ae94dea6bd645b1cd523bf2822bbc7a7ea"
+      "sha256": "588c2ce4e58c3716f3351e8c23cb75df49e6576d8ded27a6175b0d4e1f242cda"
     },
     {
       "name": "21-notifications.ps1",
@@ -138,7 +138,7 @@
     },
     {
       "name": "90-app.ps1",
-      "sha256": "ce6837e57650ab20163c7d9407a696f93c1a9f9b7e739a6cca8b044d0a4f6d8c"
+      "sha256": "1268550f43e01c557a72e9c201af2a909565c69c1a67badd16d82728abaafafe"
     },
     {
       "name": "99-Main.ps1",

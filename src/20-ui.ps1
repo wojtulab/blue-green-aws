@@ -397,6 +397,8 @@ function global:Invoke-InteractiveViewportSelection {
                 } else {
                     $lineAnsi = Get-AnsiString $rawLabel -Color $fg
                 }
+                # Optional yellow tag after the label (not part of the label: the filter does not search it)
+                if ($wItem.Item.Badge) { $lineAnsi += ' ' + (Get-AnsiString "$($wItem.Item.Badge)" -Color Yellow) }
 
                 [void]$sb.AppendLine((Pad-Line $lineAnsi $winWidth))
             }
@@ -423,11 +425,15 @@ function global:Invoke-InteractiveViewportSelection {
         try { [Console]::Write($sb.ToString()) } catch { Write-RdsIgnored $_ }
 
         # 5. Input Handling Loop
+        $redraw = $false
         while (-not [Console]::KeyAvailable) {
             Start-Sleep -Milliseconds 50
+            # A newer published version was just found in the background: draw the menu again to show its badge
+            if (Receive-UpdateCheck) { $redraw = $true; break }
             # Background deployment watcher: non-blocking, interval-throttled (see 05-Notifications.ps1)
             try { Invoke-BGWatcherTick } catch { Write-RdsIgnored $_ }
         }
+        if ($redraw) { continue }
 
         try {
             $key = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")

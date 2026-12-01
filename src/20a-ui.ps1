@@ -507,3 +507,17 @@ function Export-Report {
     }
     Read-Host "Press Enter to menu..." | Out-Null
 }
+
+function global:Receive-UpdateCheck {
+    # Non-blocking: collects the background version check (Start-UpdateCheckJob) once it has finished.
+    # Returns $true only at the moment a newer version is found ($global:UpdateAvailable), so the menu redraws once.
+    if (-not $global:UpdateCheckJob -or [string]$global:UpdateCheckJob.State -in @('NotStarted', 'Running')) { return $false }
+    $job = $global:UpdateCheckJob
+    $global:UpdateCheckJob = $null
+    $got = $null
+    try { $got = @(Receive-Job -Job $job -ErrorAction SilentlyContinue) | Where-Object { $_ } | Select-Object -First 1 } catch { Write-RdsIgnored $_ }
+    try { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch { Write-RdsIgnored $_ }
+    if ($got -isnot [System.Collections.IDictionary]) { return $false }
+    $global:UpdateAvailable = [PSCustomObject]@{ NewVersion = [string]$got['NewVersion']; CurrentVersion = [string]$got['CurrentVersion'] }
+    return $true
+}

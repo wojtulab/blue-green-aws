@@ -733,17 +733,7 @@ function Start-UpdateCheckJob {
 
 function Show-UpdateNotice {
     # Harvests the background version check when it has finished and shows the notice once (default answer: No).
-    if ($global:UpdateCheckJob) {
-        $state = [string]$global:UpdateCheckJob.State
-        if ($state -in @('NotStarted', 'Running')) { return }
-        $got = $null
-        try { $got = @(Receive-Job -Job $global:UpdateCheckJob -ErrorAction SilentlyContinue) | Where-Object { $_ } | Select-Object -First 1 } catch { Write-RdsIgnored $_ }
-        try { Remove-Job -Job $global:UpdateCheckJob -Force -ErrorAction SilentlyContinue } catch { Write-RdsIgnored $_ }
-        $global:UpdateCheckJob = $null
-        if ($got -is [System.Collections.IDictionary]) {
-            $global:UpdateAvailable = [PSCustomObject]@{ NewVersion = [string]$got['NewVersion']; CurrentVersion = [string]$got['CurrentVersion'] }
-        }
-    }
+    [void](Receive-UpdateCheck)
     if ($global:UpdateAvailable) {
         Write-Host ""
         Write-Host "====================================================" -ForegroundColor Cyan
@@ -840,12 +830,11 @@ function Select-Client-Session {
     $options = @($sessions)
 
     # Version check (notify only - the tool never updates itself)
-    $otaLabel = "Check Published Version"
-    if ($global:UpdateAvailable) {
-        $otaLabel += " [new version published: $($global:UpdateAvailable.NewVersion)]"
-    }
+    # Badge is read at every redraw: [NEW] appears as soon as the background check has found a newer version
+    $otaEntry = [PSCustomObject]@{ Label = "Check Published Version" } |
+        Add-Member -MemberType ScriptProperty -Name Badge -Value { if ($global:UpdateAvailable) { '[NEW]' } } -PassThru
     $options += "------------------------------------------"
-    $options += $otaLabel
+    $options += $otaEntry
     $options += "Show All Profiles"
     $options += (Get-SettingsLabel)
 
