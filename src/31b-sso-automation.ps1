@@ -59,6 +59,7 @@
         $StartUrl
     )
 
+    $passkey = New-SsoPasskeyState
     $proc = Start-Process -FilePath $browserExe -ArgumentList $browserArgs -PassThru
     Start-Sleep -Seconds 2
 
@@ -101,7 +102,7 @@
     $otpTries = 0
     $reconnectShown = $false
     $loginSucceeded = $false
-    $passkey = @{}   # state of Invoke-SsoPasskeyStep
+    $endReason = ''   # for the log
 
     # Injected first into every script: nothing is read or typed outside https on an allowed host.
     $hostsJson = ConvertTo-Json -InputObject @($AllowedHosts | ForEach-Object { "$_".Trim().ToLower() } | Where-Object { $_ }) -Compress
@@ -135,25 +136,32 @@
             $proc = Resolve-SsoBrowserProcess -Process $proc -ProfileId $uniqueId
             if ($proc -and $proc.HasExited) {
                 Write-Host "  [CDP] Browser window was closed." -ForegroundColor Yellow
+                $endReason = 'the browser window was closed'
                 break
             }
             try {
                 if ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Escape') {
                     Write-Host "  [CDP] ESC - automation stopped." -ForegroundColor Yellow
+                    $endReason = 'ESC'
                     break
                 }
             } catch { Write-RdsIgnored $_ }
 
-            # Passkey window of Windows: pick the line chosen in Settings; a touch or a QR scan needs more than the 90 s (once)
+            # Passkey window of Windows: pick the line chosen in Settings; a touch or a QR scan needs more time (once, 270 s from now)
             if ((Invoke-SsoPasskeyStep -State $passkey -AllowedHosts $AllowedHosts) -and -not $passkey.Extended) {
                 $passkey.Extended = $true
-                $maxSeconds += 180
+                $maxSeconds = [int]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $startTime) + 270
+            }
+            if (Test-SsoPasskeyOpen -State $passkey -GetUrl { Get-SsoActiveTabUrl -Port $Port -PageId $activePage.id -Attempts 1 }) {
+                Start-Sleep -Milliseconds 400
+                continue
             }
 
             # Refusing to type on the same page over and over gets nowhere: hand the window to the user.
             if ($script:SsoBlockedCount -ge 4) {
                 Write-Host "  [CDP] Automation stopped: the login page stayed on a host where credentials must not be typed." -ForegroundColor Yellow
                 Write-Host "        Finish the login yourself in the open browser window (the tool waits for the session)." -ForegroundColor Yellow
+                $endReason = 'login host not allowed'
                 break
             }
 
@@ -466,6 +474,7 @@
 
             if ($pageState -ne $lastPrintedState) {
                 Write-Host ("  -> State: " + $pageState) -ForegroundColor Gray
+                Write-Log ("SSO page: " + ("$pageState" -replace 'https?://\S*', '(url)')) -NoConsole   # a login url can hold a code
                 $lastPrintedState = $pageState
             }
 
@@ -774,12 +783,18 @@
                 Write-Host ""
                 Write-Host "  [SUCCESS] SSO authorization completed successfully!" -ForegroundColor Green
                 $loginSucceeded = $true
+                $endReason = 'logged in'
                 break
             }
 
             Start-Sleep -Milliseconds 400
         }
+        if (-not $endReason) {
+            $endReason = 'time limit'
+            Write-Host "  [CDP] Time limit reached ($maxSeconds s) - automation stopped." -ForegroundColor Yellow
+        }
     } finally {
+        Write-Log "SSO automation ended after $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $startTime) s: $(if ($endReason) { $endReason } else { 'error or Ctrl+C' })" -NoConsole
         # Login done: the browser is not needed any more
         if ($loginSucceeded -and -not $KeepOpen) { try { [void](Send-CDPCommand -WebSocket $ws -Method "Browser.close" -TimeoutMs 1500) } catch { Write-RdsIgnored $_ } }
         try {

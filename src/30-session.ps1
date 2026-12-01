@@ -211,6 +211,66 @@ function Check-SSOSession {
     }
 }
 
+function Get-AwsSignInCacheFiles {
+    # Fixed folders of AWS CLI v2 (AWS_CONFIG_FILE does not move them): sso\cache = sign-in tokens and client
+    # registrations, cli\cache = temporary role keys.
+    foreach ($name in 'sso', 'cli') {
+        $dir = Join-Path (Join-Path (Get-AWSDirectoryPath) $name) 'cache'
+        if (Test-Path -LiteralPath $dir) { Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -Force }
+    }
+}
+
+function Clear-AwsSignInCache {
+    <#
+    .DESCRIPTION
+    Signs out of every SSO session on this computer. 'aws sso logout' ends the sessions on the AWS side, but it leaves
+    the keys of assumed roles (source_profile) and stops at a network error, so the cache files are removed here as well.
+    Returns $true when it ran (the caller goes back to the client menu).
+    #>
+    $files = @(Get-AwsSignInCacheFiles)
+    Write-Host ""
+    if ($files.Count -eq 0) {
+        Write-Host "No saved AWS sign-ins found in $(Get-AWSDirectoryPath)." -ForegroundColor Green
+        Read-Host "Press Enter to continue..." | Out-Null
+        return $false
+    }
+    Write-Host "Sign out of ALL AWS clients: $($files.Count) file(s) in sso\cache and cli\cache of $(Get-AWSDirectoryPath)" -ForegroundColor Cyan
+    Write-Host "  Other windows of this tool, terminals and programs that use the same sign-ins (e.g. IDE plugins) lose them too." -ForegroundColor Yellow
+    Write-Host "  Do not do this while a switchover or another operation is running in another window." -ForegroundColor Yellow
+    Write-Host "  Not touched: AWS config and credentials files, KeePass pairing, settings of this tool." -ForegroundColor Gray
+    $answer = Read-Host "Sign out and remove them? (y/N)"
+    if ("$answer".Trim() -ine 'y') { return $false }
+
+    Reset-SessionState   # first: its background job could write a new role key
+    $code = 1
+    $origEAP = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'   # stderr lines must not abort it on PS 5.1
+        $out = & aws sso logout --cli-connect-timeout 10 --cli-read-timeout 10 2>&1
+        $code = $LASTEXITCODE
+        if ($code -ne 0) { Write-Log "aws sso logout: exit code $code; $(@($out) -join ' ')" -NoConsole }
+    } catch { Write-RdsIgnored $_ } finally { $ErrorActionPreference = $origEAP }
+    if ($code -ne 0) {
+        Write-Log "Sign-out on the AWS side not confirmed (no network?) - removing the local files anyway." -ForegroundColor Yellow
+    }
+
+    foreach ($f in @(Get-AwsSignInCacheFiles)) {
+        try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop } catch { Write-RdsIgnored $_ }
+    }
+    $left = @(Get-AwsSignInCacheFiles)
+    if ($left.Count -gt 0) {
+        Write-Log "$($left.Count) file(s) could not be removed (in use, or just written by another program): $(@($left | ForEach-Object { $_.FullName }) -join ', ')" -ForegroundColor Red
+        Write-Host "Close other programs that use AWS and repeat." -ForegroundColor Yellow
+    } else {
+        Write-Log "Signed out: the AWS sign-in cache is empty ($($files.Count) file(s)). The next profile you choose asks for a new login." -ForegroundColor Green
+    }
+    if (-not $Global:Config.SsoAutomation) {
+        Write-Host "With manual login your browser may still be signed in: sign out in the AWS access portal too, or use a private window." -ForegroundColor Gray
+    }
+    Read-Host "Press Enter to go to the client menu..." | Out-Null
+    return $true
+}
+
 # --- SESSION STATE / REGION ---
 
 function global:Reset-SessionState {

@@ -163,7 +163,7 @@ function Switch-ShellDryRunMode {
 
 function Get-SettingsLabel {
     $sso = if ($Global:Config.SsoAutomation) { "AUTOMATIC, $($Global:Config.SsoBrowser)" } else { "MANUAL" }
-    return "Settings (SSO login: $sso; window: $($Global:Config.WindowMode))"
+    return "Settings (SSO login: $sso; window: $($Global:Config.WindowMode)$(if (Test-SsoNeedsAdmin) { '; passkey picking OFF: not administrator' }))"
 }
 
 function Edit-AWSConfigFile {
@@ -218,6 +218,7 @@ function Show-SettingsMenu {
             "Minor upgrade sheet client: $(if ($c.MinorSheetClient) { $c.MinorSheetClient } else { '(not set - report locked)' })",
             "Patching plan (minor upgrade sheet): max servers per day: $(Get-MinorSheetMaxPerDay)",
             "Edit AWS config file ($(Get-AWSConfigFilePath))",
+            "Sign out of AWS (clear the saved SSO sign-ins of all clients)",
             "Back"
         )
         $idx = Show-Menu -Title "Settings - select a line to change it (saved in rds_bg_manager.settings.json)" -Options $options
@@ -233,6 +234,7 @@ function Show-SettingsMenu {
             5 { Select-ClientSetting -Key 'MinorSheetClient' -Title 'Minor upgrade sheet'; continue }
             6 { $n = "$(Read-Host "Max servers patched per day (1-50, now $(Get-MinorSheetMaxPerDay))")".Trim() -as [int]; if ($n -ge 1 -and $n -le 50) { $c.MaxPatchPerDay = $n } else { continue } }
             7 { Edit-AWSConfigFile; continue }
+            8 { if (Clear-AwsSignInCache) { $global:RestartSessionSelection = $true; return }; continue }
             default { return }
         }
         [void](Save-UserSettings)
@@ -761,6 +763,7 @@ function Start-RdsMain {
         Read-Host "Press Enter to exit"
         exit 1
     }
+    if (Invoke-SsoElevation) { return }   # a copy with administrator rights took over (passkey picking)
 
     Invoke-LogRetention
     if ((Get-RdsRootPath) -match '(?i)OneDrive') {
@@ -785,10 +788,10 @@ function Start-RdsMain {
     $savedRegionEnv = @{ AWS_REGION = $env:AWS_REGION; AWS_DEFAULT_REGION = $env:AWS_DEFAULT_REGION }
     try {
         while ($true) {
-            $global:RestartSessionSelection = $false
             $global:AWSConfigDataCache = $null  # Clear config cache on session restart
             # Loop wrapper for Select-AWSProfile to avoid deep recursion (3.7)
             while ($true) {
+                $global:RestartSessionSelection = $false   # also after F1 / sign-out in the client menu itself
                 $result = Select-AWSProfile
                 if ($result -ne "__RESTART__") { break }
             }
