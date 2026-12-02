@@ -179,6 +179,7 @@ function global:Show-Menu {
                 $parts += "F5 to refresh"
             }
             $parts += "F3 AWS web"
+            $parts += "F1 Change client"
             $lines += Get-AnsiString ($parts -join ' | ') -Color DarkGray
         }
         if ($MultiSelect) {
