@@ -218,12 +218,14 @@ function Show-SettingsMenu {
             "Minor upgrade sheet client: $(if ($c.MinorSheetClient) { $c.MinorSheetClient } else { '(not set - report locked)' })",
             "Patching plan (minor upgrade sheet): max servers per day: $(Get-MinorSheetMaxPerDay)",
             "Edit AWS config file ($(Get-AWSConfigFilePath))",
-            "Required programs (show / install: AWS CLI, PowerShell 7, ...)",
+            "Required programs (show / install: AWS CLI, PowerShell 7; recommended ones)",
             "Sign out of AWS (clear the saved SSO sign-ins of all clients)",
             "Back"
         )
-        $idx = Show-Menu -Title "Settings - select a line to change it (saved in rds_bg_manager.settings.json)" -Options $options
-        switch ($idx) {
+        $res = Resolve-MenuResult -Result (Show-Menu -Title "Settings - select a line to change it (saved in rds_bg_manager.settings.json)" -Options $options) -Count $options.Count -ExcludeLast 1
+        if ($res.Action -eq 'Refresh') { continue }
+        if ($res.Action -ne 'Selected') { return }
+        switch ($res.Index) {
             0 { $c.SsoAutomation = -not [bool]$c.SsoAutomation }
             1 { $c.SsoBrowser = if ($c.SsoBrowser -eq 'Chrome') { 'Edge' } else { 'Chrome' } }
             2 { $c.SsoPasskey = switch (Get-SsoPasskeyChoice) { 'Manual' { 'SecurityKey' } 'SecurityKey' { 'Phone' } default { 'Manual' } } }
@@ -366,7 +368,14 @@ function Show-AuditLog-View {
         try { $data = Read-ShellAuditLogEntries -Path $path -Filter $filter -Max 50 } catch {
             Write-Host "Could not read $($path): $($_.Exception.Message)" -ForegroundColor Red
         }
-        Write-Host "AUDIT LOG - $leaf$(if ($filter) { "  (filter: '$filter')" })" -ForegroundColor Yellow
+        $chainTag = ''
+        $chainColor = 'DarkGray'
+        if (Test-Path -LiteralPath $path) {
+            if (Test-AuditChain -Path $path) { $chainTag = '  [CHAIN OK]'; $chainColor = 'Green' }
+            else { $chainTag = '  [CHAIN BROKEN - TAMPERED OR CORRUPT]'; $chainColor = 'Red' }
+        }
+        Write-Host "AUDIT LOG - $leaf$(if ($filter) { "  (filter: '$filter')" })" -ForegroundColor Yellow -NoNewline
+        if ($chainTag) { Write-Host $chainTag -ForegroundColor $chainColor } else { Write-Host "" }
         if (-not (Test-Path -LiteralPath $path)) {
             Write-Host "No audit entries yet ($path)." -ForegroundColor DarkGray
         } elseif ($data) {
@@ -381,10 +390,18 @@ function Show-AuditLog-View {
             }
         }
         Write-Host ""
-        $choice = Read-Host "F = filter text, C = clear filter, M = other month, Enter = back"
+        $choice = Read-Host "F = filter text, C = clear filter, M = other month, E = export, Enter = back"
         switch ("$choice".Trim().ToUpperInvariant()) {
             'F' { $filter = "$(Read-Host 'Filter text (empty = no filter)')".Trim() }
             'C' { $filter = '' }
+            'E' {
+                if ($data -and @($data.Entries).Count -gt 0) {
+                    Export-Report -Data @($data.Entries) -DefaultFileName "AuditLog" -SkipPrompt
+                } else {
+                    Write-Host "Nothing to export." -ForegroundColor Yellow
+                    Read-Host "Press Enter..." | Out-Null
+                }
+            }
             'M' {
                 $files = @(Get-ShellAuditLogFiles)
                 if ($files.Count -eq 0) {
@@ -664,7 +681,8 @@ function Start-UpdateCheckJob {
         try {
             $resp = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 8 -MaximumRedirection 3
             # a UTF-8 BOM stays at the start of the text (U+FEFF, or its three bytes read as Latin-1) and would hide '# VERSION:'
-            $content = ([string]$resp.Content).TrimStart([char]0xFEFF, [char]0xEF, [char]0xBB, [char]0xBF)
+            $rawContent = if ($resp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($resp.Content) } else { [string]$resp.Content }
+            $content = $rawContent.TrimStart([char]0xFEFF, [char]0xEF, [char]0xBB, [char]0xBF)
             if ($content.Length -gt 2MB) { return $null }   # SEC2-15..22: a version header is small; a large answer is not read
             if ($content -match '(?m)^#\s*VERSION:\s*(\d+\.\d+\.\d+\.\d+)') {
                 $remote = $Matches[1]
@@ -678,7 +696,8 @@ function Start-UpdateCheckJob {
 function Show-UpdateNotice {
     # Harvests the background version check when it has finished and shows the notice once (default answer: No).
     [void](Receive-UpdateCheck)
-    if ($global:UpdateAvailable) {
+    if ($global:UpdateAvailable -and -not $global:UpdateNoticeShown) {
+        $global:UpdateNoticeShown = $true
         Write-Host ""
         Write-Host "====================================================" -ForegroundColor Cyan
         Write-Host "  NEW VERSION PUBLISHED" -ForegroundColor Green
@@ -751,6 +770,9 @@ function Start-RdsMain {
             if ($mainResult -eq 'Quit') {
                 try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
                 Clear-Host
+                if ($global:LogLinesLost -and [int]$global:LogLinesLost -gt 0) {
+                    Write-Host "Note: $($global:LogLinesLost) log line(s) could not be written to the log file during this session." -ForegroundColor Yellow
+                }
                 Write-Host "Exiting..."
                 return
             }
@@ -817,7 +839,9 @@ function Select-AWSProfile {
     if ($sessionInfo -eq "__OTA__") { return "__RESTART__" }
 
     Write-Log "Loading AWS Profiles..." -ForegroundColor Green
+    $origEAP = $ErrorActionPreference
     try {
+        $ErrorActionPreference = 'Continue'
         $allProfiles = aws configure list-profiles
         if ($allProfiles -is [string]) { $allProfiles = @($allProfiles) }
         elseif ($allProfiles -is [Array]) { }
@@ -825,6 +849,8 @@ function Select-AWSProfile {
     } catch {
         Write-Log "Error listing profiles: $_" -ForegroundColor Red
         $allProfiles = @()
+    } finally {
+        $ErrorActionPreference = $origEAP
     }
 
     # Store config metadata globally for header use
@@ -847,8 +873,7 @@ function Select-AWSProfile {
         $displayProfilesRaw = $allProfiles
     }
 
-    # Create Color-Coded Options
-    # Kolorki dla lepszej czytelnosci / Colors for better readability
+    # Create color-coded options for better readability
     $displayProfiles = @()
     foreach ($prof in $displayProfilesRaw) {
         $meta = if ($global:AWSConfigMetadata.ContainsKey($prof)) { $global:AWSConfigMetadata[$prof] } else { $null }
@@ -888,7 +913,8 @@ function Select-AWSProfile {
         try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
         Clear-Host
         Write-Log "Starting AWS SSO Configuration..." -ForegroundColor Cyan
-        aws configure sso
+        $origEAP = $ErrorActionPreference
+        try { $ErrorActionPreference = 'Continue'; aws configure sso } finally { $ErrorActionPreference = $origEAP }
         $global:AWSConfigDataCache = $null   # new profile / session -> re-parse config
         Write-Log "Configuration complete." -ForegroundColor Green
         Read-Host "Press Enter to reload profiles..."

@@ -2,39 +2,39 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "cf706997f210fc4225b8316e91e6dfd3e20383103fbb0ab86eda84fe2512cbf3"
+      "sha256": "2359de948aeb16b92ecadaab0f47b9a80048c4a4fe5768f31892e6c2de8af7e9"
     },
     {
       "name": "10-core-base.ps1",
-      "sha256": "2db6a05236e42ecd6ab3f270069f31c2b46c83e1a1a6dbe1e2e9a54879b2e326"
+      "sha256": "b3c78eee443ff5a2c74efb9657fcce0988b4e1f5d3b46472ae9fd9d598837542"
     },
     {
       "name": "10a-core-base.ps1",
-      "sha256": "49f783f57abd1e23d7e0b3e426dd8fcf4c0aa31602643e6f3f4c9596f9710c19"
+      "sha256": "9ef736edf300eb4ef4bf3b790164aab825dd8a0419a4bc075badbbee3ad34d1b"
     },
     {
       "name": "11-core-data.ps1",
-      "sha256": "0dedfd23b521b655c29ad1398daaefbea1a50f2ef4dd6db66d1f02eb7c271855"
+      "sha256": "a0c13b49d2337c4fd402b3c764af1038c57ad90bf4735eb93500bd00a5b8b969"
     },
     {
       "name": "20-ui.ps1",
-      "sha256": "28e150aab7945e294d58262b24c2095185f975f994449c6590c0ebe61ffeed4b"
+      "sha256": "ca4d2ff5de2cf9d5f1fe6403e53e3371752039d9daed2f9ceb1545b8145b2441"
     },
     {
       "name": "20a-ui.ps1",
-      "sha256": "588c2ce4e58c3716f3351e8c23cb75df49e6576d8ded27a6175b0d4e1f242cda"
+      "sha256": "ea7a229acc3ea9470d9930cf90628f1d001e2e17bc35839711a2850ee8f3723f"
     },
     {
       "name": "21-notifications.ps1",
-      "sha256": "3183dc5ccaf5a6ef00c784f52f05f455cfe3ab1aa5f9260616750b563f31a4b2"
+      "sha256": "7e551435ef759d36302219095d540d90e311686d88d5187a7bfad6b0b7dadf90"
     },
     {
       "name": "21a-notifications.ps1",
-      "sha256": "41183430b194ea79cb690eb3fc245909f5042c41f86f57439cc3c71f99c730c5"
+      "sha256": "345807b5b24838c64bdf1e89a76fd8deb297449e54e6cea14aa444cc6460001b"
     },
     {
       "name": "30-session.ps1",
-      "sha256": "054b09c9f0d5908b1035b22770c938ad232d740d1b5ee84a2a8d07e8147f37b3"
+      "sha256": "bd3fd66ac48dcf281cbcaa96ae6d92b5e67a30be1d6dd72db1371e087d8a82c9"
     },
     {
       "name": "31-sso-automation.ps1",
@@ -58,15 +58,15 @@
     },
     {
       "name": "40a-ec2-tags-monitor.ps1",
-      "sha256": "47d32550dd97e3fc3f93b09732ad034ddecf94ef2c9c80867a5d1302af42c4f9"
+      "sha256": "83d7db5d736eb7507c0ddb145df1863936715fc23278ab40c78ac668f20a7066"
     },
     {
       "name": "41-reports.ps1",
-      "sha256": "7c89fb49060fcf3a1ca414b326066a6d6d32e700a1741fc8c2e70437af7198b3"
+      "sha256": "da4ec707a07ed72544c57f8ca8d3bbb23277de2b0402d302e597f542f55bdb0c"
     },
     {
       "name": "41a-reports.ps1",
-      "sha256": "b8f19dd44913a3be59f6b60a6a18bc90ebdf574f4ef5397b29b2c73f769d6aad"
+      "sha256": "13a4e98d3daf6022253e628f688a79f82513962b32dc5c16580208c2bb24805c"
     },
     {
       "name": "41b-patching-analysis.ps1",
@@ -74,7 +74,7 @@
     },
     {
       "name": "41c-minor-upgrade-sheet.ps1",
-      "sha256": "769aa17bddab58349e87a6f5a17ff60103f93550fe40e607182b2734a698e50f"
+      "sha256": "53a34f82ed3b89621b9bc1e5ea2e8bc0479f599c99087ce0cbfa74cfa2fc75ae"
     },
     {
       "name": "41d-minor-sheet-ec2.ps1",
@@ -82,27 +82,27 @@
     },
     {
       "name": "42-instances-ops.ps1",
-      "sha256": "b9942f1f41d6d4c5361e3f71cc4d3e6aae4fb14b344698afb01cad3bb62deebf"
+      "sha256": "2cfad2646c6a97883971be150097483d6cab5dc56ebaae33abc76792a96fd206"
     },
     {
       "name": "42a-instances-ops.ps1",
-      "sha256": "6d52df5bcdc21c6fb1bb67e06ef29dbdb5817fac9962ce27fef0b13b7fb37ae1"
+      "sha256": "c6ade8b46c4925f8eea6a5395bf4115579bb090c5b52cc57cbc24eaf3591b51d"
     },
     {
       "name": "43-snapshots.ps1",
-      "sha256": "16f596413e705a0bb37bbc0fab48c5be3c6217476d6b0717ead7888413d48597"
+      "sha256": "f7f05babc8671c5ecdba98d6fa71f6a7b36206e4fbaffbdb960b0b2b25a8aca7"
     },
     {
       "name": "43a-snapshots.ps1",
-      "sha256": "1a2d36ca82336f74f6958ac14968d62c3a75265215370559ff1d9b8f7fcc05d6"
+      "sha256": "a2d1a8a90073c3a352db952a703d365eb8cc87ccc865eb8200f5ec5eed0cfa69"
     },
     {
       "name": "44-bg-create.ps1",
-      "sha256": "4e9ece2ee6070f2e4c964e8b0a2ad53e0f757d6db83784135e2919fe76ff9103"
+      "sha256": "9c40f027825eeb1d4391c5084c9fa971f476130aa16df4ab30e6c03ae97f86b6"
     },
     {
       "name": "44a-bg-create.ps1",
-      "sha256": "0c864070610e47dc6efd0c5297ad1221f3c6748cf14e8130df41926dc24011c4"
+      "sha256": "680e21107ce382d6891c6e69efb3e1baa28b414d2b1c938aa02cbab8e79b1cf0"
     },
     {
       "name": "44b-bg-create.ps1",
@@ -110,39 +110,39 @@
     },
     {
       "name": "44c-bg-preflight.ps1",
-      "sha256": "7265a6ab72bdc994e49f1ad903a5076808a211a8ea63fcf531a5d7192d59f182"
+      "sha256": "13f535d6a0c9fac747fdda90ad96afef35a7374fb0941eb22970d09098e04ac2"
     },
     {
       "name": "45-bg-monitor.ps1",
-      "sha256": "1c12c0188f0be4c9d5b8a169922e88f1ad275fe062ab36c46bdc6b4b2a57be9d"
+      "sha256": "ee6efb82bb58a3cdbc2a89ae54dd2b0607a5fb98163c80509cd2f74187c84e80"
     },
     {
       "name": "45a-bg-checks.ps1",
-      "sha256": "ff9bb941f78005e6dbdfe1cd3b5c75eaf00c0074d879a464ce317598ce89dec8"
+      "sha256": "13092e79c71b5e1afdecea66149b967d658439cb7c27e9444ff480bed15aa7e7"
     },
     {
       "name": "46-bg-switchover-delete.ps1",
-      "sha256": "fb566e7186bfb09f478f6eb675da0adf31ff4d89c030735cf9d3bd1eedf3c7d3"
+      "sha256": "546145605a561b09454cc4ef12429a84d659e49468c291751e16eabd8cb85f9c"
     },
     {
       "name": "46a-bg-switchover-delete.ps1",
-      "sha256": "f2192d5466531e2fba200f58da086e1a805cd1e18036da01519b42add4d59ef6"
+      "sha256": "674fc5e7d9b5327102454ab48cded6a03406d4944980e4fc645442cf17f0d3d2"
     },
     {
       "name": "46b-bg-switchover-delete.ps1",
-      "sha256": "2cc2fbdbf2c6f3b3110833ce2226ddd6da49d6aeee3e452f9b5def7b5fec42e0"
+      "sha256": "13edefb4854bb25fe62d2bd3e2404a5a9d3909907534fc29a3417cbfe517fe48"
     },
     {
       "name": "47-inventory.ps1",
-      "sha256": "3ce078dec96086651001a4cfbb1bcf46f5d9f407228f5c53dd166480e77f773e"
+      "sha256": "1b3b99522c68d70d99946e3facbf3ee81a8c376aa91686e8e66e22d747a71dce"
     },
     {
       "name": "90-app.ps1",
-      "sha256": "b162d14ea8d6505cd051936c9ee23db5d82f9404da24f1594086645ba49b2f9b"
+      "sha256": "ffdf01a4595df0683f27d06ddea7145f1c1ae06bb568a0a1e7aca16a14571680"
     },
     {
       "name": "90a-programs.ps1",
-      "sha256": "ca13c1cd3d882eb8238b74801284afcf9a4c208c5e87852cd617a1e64393c4e9"
+      "sha256": "ce4e298acf329a14d4dacceeaa14a3d271084e8e4723c483c62e915c2994b40e"
     },
     {
       "name": "99-Main.ps1",

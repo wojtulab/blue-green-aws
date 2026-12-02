@@ -257,6 +257,7 @@ function Wait-BGSwInterval {
             if ($StopKeys -contains $name) { return $name }
             $k = Read-BGSwKey
         }
+        try { Invoke-BGWatcherTick | Out-Null } catch { Write-RdsIgnored $_ }
         Start-Sleep -Milliseconds 100
     }
     return $null
@@ -434,24 +435,19 @@ function Monitor-BGStatus-Interactive {
             if ($greenNotReady) { $statusLine += (Get-AnsiString "  (green not ready: $greenNotReady)" -Color Yellow) }
             [void]$sb.AppendLine((Pad-Line $statusLine $winWidth))
 
-            # Notification marking (tracker owned by the notifications area)
+            # Notification marking (tracker owned by the notifications area - atomic under Enter-BGTrackerLock)
             if ($status -in @("AVAILABLE", "SWITCHOVER_COMPLETED", "FAILED", "SWITCHOVER_FAILED", "INVALID_CONFIGURATION") -and -not $errText -and -not $greenNotReady) {
                 try {
-                    $tracked = @(Get-TrackedBGDeployments)
-                    $matched = @($tracked | Where-Object { $_.BgId -eq $bgId -and -not $_.Notified })
-                    if ($matched.Count -gt 0) {
-                        $isSuccess = ($status -in @("AVAILABLE", "SWITCHOVER_COMPLETED"))
-                        $notifTitle = if ($isSuccess) { "RDS Blue/Green Ready ✓" } else { "RDS Blue/Green Error ⚠" }
-                        $notifMsg = if ($isSuccess) { "Deployment '$bgName' ($($roles.Source.Id)) is $status and ready for switchover!" } else { "Deployment '$bgName' ($($roles.Source.Id)) failed with status: $status" }
-                        if ($status -eq 'SWITCHOVER_COMPLETED') { $notifMsg = "Deployment '$bgName' switchover completed - production is now '$($roles.Production.Id)'." }
-                        Send-BGNotification -Title $notifTitle -Message $notifMsg -Status $status
-                        foreach ($m in $matched) {
-                            $m.Notified = $true
-                            $m.Status = $status
-                            $m.CompletedAt = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
-                        }
-                        Save-TrackedBGDeployments -Deployments $tracked | Out-Null
+                    $monRes = [PSCustomObject]@{
+                        BgId      = $bgId
+                        Status    = $status
+                        NotFound  = $false
+                        Error     = $null
+                        Region    = (Get-EffectiveRegion)
+                        Profile   = $global:AWSProfile
+                        Ambiguous = $false
                     }
+                    [void](Update-BGTrackerFromResults -Results @($monRes) -LockTimeoutMs 1500 -Async)
                 } catch { Write-RdsIgnored $_ }
             }
 
@@ -480,7 +476,9 @@ function Monitor-BGStatus-Interactive {
                 [void]$sb.AppendLine((Pad-Line (Get-AnsiString $srcLabel -Color Cyan) $winWidth))
                 [void]$sb.AppendLine((Pad-Line (Get-AnsiString $tgtLabel -Color Green) $winWidth))
             }
-            [void]$sb.AppendLine((Pad-Line (Get-AnsiString "  Replica Lag:               $lagText" -Color $lagColor) $winWidth))
+            $lagTrend = if (-not $roles.SwitchedOver) { Get-BGSwLagTrendText -BGDeploymentId $bgId } else { '' }
+            $lagDisplay = if ($lagTrend) { "$lagText  [$lagTrend]" } else { $lagText }
+            [void]$sb.AppendLine((Pad-Line (Get-AnsiString "  Replica Lag:               $lagDisplay" -Color $lagColor) $winWidth))
             [void]$sb.AppendLine((Pad-Line "" $winWidth))
 
             # SwitchoverDetails table
@@ -499,10 +497,14 @@ function Monitor-BGStatus-Interactive {
                 [void]$sb.AppendLine((Pad-Line "" $winWidth))
             }
 
-            # Tasks checklist
+            # Tasks checklist with progress bar
             $tasks = @(@($bg.Tasks) | Where-Object { $null -ne $_ })
             if ($tasks.Count -gt 0) {
-                [void]$sb.AppendLine((Pad-Line (Get-AnsiString "  TASKS:" -Color Yellow) $winWidth))
+                $doneTasks = @($tasks | Where-Object { [string]$_.Status -eq 'COMPLETED' }).Count
+                $taskPct = [int][math]::Floor(($doneTasks * 100) / $tasks.Count)
+                $filled = [int][math]::Floor($taskPct / 5)
+                $taskBar = "[{0}{1}] {2,3}% ({3}/{4} completed)" -f ('#' * $filled), ('-' * (20 - $filled)), $taskPct, $doneTasks, $tasks.Count
+                [void]$sb.AppendLine((Pad-Line (Get-AnsiString "  TASKS: $taskBar" -Color Yellow) $winWidth))
                 [void]$sb.AppendLine((Pad-Line (Get-AnsiString $line -Color DarkGray) $winWidth))
                 $textInfo = (Get-Culture).TextInfo
                 foreach ($task in $tasks) {

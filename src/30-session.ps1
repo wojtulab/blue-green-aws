@@ -305,6 +305,7 @@ function global:Reset-SessionState {
     $script:ProfileRegionCache = @{}
     $script:BGCreateOrderableCache = @{}
     $global:SsoLoginLastTry = @{}
+    try { Reset-BGWatcherState } catch { Write-RdsIgnored $_ }
     if (-not $KeepRegion) { Set-RegionEnvironment -Region $null }
 }
 
@@ -404,12 +405,14 @@ function global:Select-SessionRegion-Interactive {
 
 function Remove-AWSProfile-Interactive {
     Write-Log "Fetching profiles to delete..." -ForegroundColor Green
+    $origEAP = $ErrorActionPreference
     try {
+        $ErrorActionPreference = 'Continue'
         $profilesRaw = aws configure list-profiles
         if ($profilesRaw -is [string]) { $profiles = @($profilesRaw) }
         elseif ($profilesRaw -is [Array]) { $profiles = $profilesRaw }
         else { $profiles = @() }
-    } catch { return }
+    } catch { return } finally { $ErrorActionPreference = $origEAP }
 
     if ($profiles.Count -eq 0) {
         Write-Host "No profiles found." -ForegroundColor Yellow
@@ -423,10 +426,7 @@ function Remove-AWSProfile-Interactive {
 
     $profileToDelete = $profiles[$res.Index]
 
-    # Lepiej zapytac dwa razy niz zalowac / Better ask twice than sorry
-    $confirm = Read-Host "Are you sure you want to delete profile '$profileToDelete'? (Type 'DELETE' to confirm)"
-    if ($confirm -ne "DELETE") {
-        Write-Host "Cancelled." -ForegroundColor Yellow
+    if (-not (Confirm-CriticalAction -Action 'DELETE' -Resources @($profileToDelete))) {
         Start-Sleep -Seconds 1
         return
     }
@@ -481,7 +481,11 @@ function Remove-AWSProfile-Interactive {
     if ($script:ProfileRegionCache) { $script:ProfileRegionCache.Remove($profileToDelete) }
 
     if ($removedAny) {
-        Write-Host "Profile '$profileToDelete' successfully deleted." -ForegroundColor Green
+        Write-Log "Profile '$profileToDelete' deleted from AWS config/credentials." -ForegroundColor Green
+        if ($profileToDelete -eq $global:AWSProfile) {
+            $global:AWSProfile = $null
+            Reset-SessionState
+        }
     } else {
         Write-Host "Profile not found in config/credentials files (it might be environment variable based?)." -ForegroundColor Yellow
     }

@@ -413,8 +413,10 @@ function Upgrade-Database-Interactive {
             $og = Select-InstOpsOptionGroup -Engine ([string]$instance.Engine) -TargetVersion $targetVer
             if (-not $og.Ok) { Write-Host "Operation cancelled." -ForegroundColor Yellow; Read-Host "Press Enter to menu..."; return }
             $plan.OptionGroup = $og.Name
-        } elseif ($customOg.Count -gt 0) {
+        } elseif ($customOg.Count -gt 0 -and -not $isMajor) {
             Write-Host "INFO: custom option group '$($customOg[0].OptionGroupName)' is kept (no major version change)." -ForegroundColor DarkGray
+        } elseif ($customOg.Count -gt 0 -and $role.IsAurora) {
+            Write-Host "INFO: Aurora cluster upgrade does not change instance option group '$($customOg[0].OptionGroupName)'." -ForegroundColor DarkGray
         }
         if ((Get-ProfileEnvironmentClass) -eq 'PROD') {
             Write-Host "INFO: for PROD major upgrades a Blue/Green deployment (minimal downtime, tested Green first) is recommended." -ForegroundColor Cyan
@@ -483,6 +485,7 @@ function Upgrade-Database-Interactive {
     if ($plan.ParameterGroup) { Write-Host "Parameter group: $($plan.ParameterGroup)" -ForegroundColor White }
     if ($plan.ClusterParameterGroup) { Write-Host "Cluster parameter group: $($plan.ClusterParameterGroup)" -ForegroundColor White }
     if ($plan.InstanceParameterGroup) { Write-Host "Instance parameter group: $($plan.InstanceParameterGroup)" -ForegroundColor White }
+    if ($plan.OptionGroup) { Write-Host "Option group:   $($plan.OptionGroup)" -ForegroundColor White }
     Write-Host "Snapshot:       $(if ($wantSnap) { $snapName } else { 'none' })" -ForegroundColor White
     Write-Host "Apply:          $(if ($plan.ApplyNow) { 'IMMEDIATELY (downtime now)' } else { 'next maintenance window' })" -ForegroundColor White
     $confirmId = if ($plan.IsCluster) { $plan.ClusterId } else { $selId }

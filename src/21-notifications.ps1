@@ -71,33 +71,8 @@ function Set-BGTrackerProperty {
 }
 
 function Write-BGNotifTextFile {
-    # UTF-8 without BOM, temp file + replace (a crash or a second window never sees a half-written file).
     param([string]$Path, [string]$Text)
-    $dir = Split-Path -Path $Path -Parent
-    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $tmp = "$Path.tmp-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
-    [System.IO.File]::WriteAllText($tmp, $Text, (New-Object System.Text.UTF8Encoding($false)))
-    $lastErr = $null
-    for ($i = 0; $i -lt 5; $i++) {
-        try {
-            if ([System.IO.File]::Exists($Path)) { [System.IO.File]::Replace($tmp, $Path, $null) }
-            else { [System.IO.File]::Move($tmp, $Path) }
-            return
-        } catch {
-            $lastErr = $_
-            [System.Threading.Thread]::Sleep(100)
-        }
-    }
-    # Last resort (e.g. a file system without atomic replace): overwrite in place.
-    try {
-        [System.IO.File]::Copy($tmp, $Path, $true)
-        [System.IO.File]::Delete($tmp)
-        return
-    } catch {
-        try { [System.IO.File]::Delete($tmp) } catch { Write-RdsIgnored $_ }
-        if ($lastErr) { throw $lastErr }
-        throw
-    }
+    Write-AtomicTextFile -Path $Path -Text $Text
 }
 
 # --- CONFIG ---
@@ -427,7 +402,7 @@ function Invoke-BGNotificationSound {
                 param([string]$p)
                 $v = @($p -split ',' | ForEach-Object { [int]$_ })
                 for ($i = 0; $i + 1 -lt $v.Count; $i += 2) {
-                    try { [System.Console]::Beep($v[$i], $v[$i + 1]) } catch { Write-RdsIgnored $_ }
+                    try { [System.Console]::Beep($v[$i], $v[$i + 1]) } catch { $null = $_ }
                 }
             } -ArgumentList @(($pattern -join ','))
             if ($j) { $script:BGNotifySoundJobs.Add($j) }
@@ -485,8 +460,8 @@ if (-not $toastShown) {
         $ni.Visible = $true
         $ni.ShowBalloonTip(8000)
         Start-Sleep -Seconds 9
-    } catch { Write-RdsIgnored $_ } finally {
-        if ($ni) { try { $ni.Visible = $false; $ni.Dispose() } catch { Write-RdsIgnored $_ } }
+    } catch { $null = $_ } finally {
+        if ($ni) { try { $ni.Visible = $false; $ni.Dispose() } catch { $null = $_ } }
     }
 }
 '@
@@ -505,8 +480,8 @@ function Start-BGNotifyProcess {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
     $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardOutput = $false
+    $psi.RedirectStandardError = $false
     $psi.CreateNoWindow = $true
     if ($psi.PSObject.Properties['ArgumentList'] -and $null -ne $psi.ArgumentList) {
         foreach ($a in $Arguments) { $psi.ArgumentList.Add([string]$a) }
@@ -646,7 +621,7 @@ function Get-BGWatcherJobScript {
         try {
             $parsed = ConvertFrom-Json -InputObject $ItemsJson
             $items = @($parsed)
-        } catch { Write-RdsIgnored $_ }
+        } catch { $null = $_ }
         foreach ($it in $items) {
             if ($null -eq $it) { continue }
             $res = [ordered]@{

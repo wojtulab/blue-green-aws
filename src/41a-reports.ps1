@@ -360,10 +360,68 @@ function Show-InstanceReports-Menu {
     }
 }
 
+function global:Get-AwsCallDiagnosticsData {
+    # Aggregates logs\aws_calls_*.jsonl into per-operation latency (p50/p95 ms) and error/throttling counts.
+    param([string]$LogDir = $global:LogDir)
+    $rows = New-Object System.Collections.Generic.List[object]
+    if (-not $LogDir -or -not (Test-Path -LiteralPath $LogDir)) { return @() }
+    $files = @(Get-ChildItem -LiteralPath $LogDir -Filter 'aws_calls_*.jsonl' -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+    if ($files.Count -eq 0) { return @() }
+    $entries = New-Object System.Collections.Generic.List[object]
+    foreach ($f in $files) {
+        foreach ($line in @([System.IO.File]::ReadAllLines($f.FullName))) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            try { $e = ConvertFrom-Json -InputObject $line; if ($e -and $e.service) { $entries.Add($e) } } catch { $null = $_ }
+        }
+    }
+    if ($entries.Count -eq 0) { return @() }
+    foreach ($g in @($entries | Group-Object { "$($_.service) $($_.op)" })) {
+        $ms = @($g.Group | ForEach-Object { [int]$_.ms } | Sort-Object)
+        $n = $ms.Count
+        $p50 = $ms[[int][math]::Floor(($n - 1) * 0.50)]
+        $p95 = $ms[[int][math]::Floor(($n - 1) * 0.95)]
+        $throttled = @($g.Group | Where-Object { [string]$_.kind -eq 'Throttling' }).Count
+        $authErr = @($g.Group | Where-Object { [string]$_.kind -eq 'Auth' }).Count
+        $errors = @($g.Group | Where-Object { [int]$_.exit -ne 0 }).Count
+        $rows.Add([PSCustomObject]@{
+            Operation  = $g.Name
+            Calls      = $n
+            P50Ms      = $p50
+            P95Ms      = $p95
+            MaxMs      = $ms[-1]
+            Errors     = $errors
+            Throttling = $throttled
+            AuthErrors = $authErr
+        })
+    }
+    return @($rows | Sort-Object P95Ms -Descending)
+}
+
+function Show-AwsCallDiagnostics {
+    Show-Header
+    Write-Host "AWS CLI CALL DIAGNOSTICS (logs\aws_calls_*.jsonl)" -ForegroundColor Cyan
+    Write-Host "--------------------------------------------------" -ForegroundColor DarkGray
+    $data = @(Get-AwsCallDiagnosticsData)
+    if ($data.Count -eq 0) {
+        Write-Host "No AWS CLI call telemetry recorded yet." -ForegroundColor Yellow
+        Read-Host "Press Enter to menu..." | Out-Null
+        return
+    }
+    Write-Host ("{0,-44} {1,6} {2,7} {3,7} {4,7} {5,6} {6,6}" -f 'Operation', 'Calls', 'p50ms', 'p95ms', 'maxms', 'Err', 'Throt') -ForegroundColor White
+    Write-Host ("-" * 92) -ForegroundColor DarkGray
+    foreach ($r in ($data | Select-Object -First 30)) {
+        $col = if ($r.Errors -gt 0 -or $r.Throttling -gt 0) { 'Yellow' } elseif ($r.P95Ms -ge 5000) { 'DarkYellow' } else { 'Gray' }
+        $op = if ($r.Operation.Length -gt 44) { $r.Operation.Substring(0, 43) + '~' } else { $r.Operation }
+        Write-Host ("{0,-44} {1,6} {2,7} {3,7} {4,7} {5,6} {6,6}" -f $op, $r.Calls, $r.P50Ms, $r.P95Ms, $r.MaxMs, $r.Errors, $r.Throttling) -ForegroundColor $col
+    }
+    Write-Host ""
+    Export-Report -Data $data -DefaultFileName "AwsCallDiagnostics"
+}
+
 function Show-OtherReports-Menu {
     while ($true) {
         if ($global:RestartSessionSelection) { return }
-        $menuOptions = @("Pending OS Upgrade", "DB All Details", "DB Versions (Compact)", "Recommendation list", "CloudWatch Alarms (RDS)", "Storage Health", "Snapshot Retention Audit", "BG patching analysis", "Minor upgrade sheet", "Back")
+        $menuOptions = @("Pending OS Upgrade", "DB All Details", "DB Versions (Compact)", "Recommendation list", "CloudWatch Alarms (RDS)", "Storage Health", "Snapshot Retention Audit", "BG patching analysis", "Minor upgrade sheet", "AWS Call Diagnostics", "Back")
         $r = Resolve-MenuResult -Result (Show-Menu -Title "Other Reports" -Options $menuOptions) -Count $menuOptions.Count -ExcludeLast 1
         if ($r.Action -eq 'Refresh') { Get-CachedRDSInstances -Force | Out-Null; continue }
         if ($r.Action -ne 'Selected') { return }
@@ -377,6 +435,7 @@ function Show-OtherReports-Menu {
             6 { Show-SnapshotRetentionAudit }
             7 { Show-PatchingAnalysis }
             8 { Show-MinorUpgradeSheet }
+            9 { Show-AwsCallDiagnostics }
         }
     }
 }

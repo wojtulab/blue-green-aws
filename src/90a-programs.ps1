@@ -1,5 +1,5 @@
 ﻿# --- REQUIRED PROGRAMS ---
-# Shows what the tool needs and what is missing. Each install needs a 'y' and runs the shown winget command (winget checks
+# Shows what the tool needs (AWS CLI v2, PowerShell 7), what is only recommended, and what is missing. Each install needs a 'y' and runs the shown winget command (winget checks
 # the hash of the file; its licence questions and the Windows administrator prompt stay with the user). Without winget, or
 # when it fails, the official page opens in the browser. The tool downloads no installer itself.
 # Only missing programs can be installed: updating PowerShell 7 here could close open windows of this tool.
@@ -14,18 +14,25 @@ function Test-ConsoleInputRedirected {
 }
 
 function Get-AwsCliStatus {
+    $origEAP = $ErrorActionPreference
+    $exitCode = 0
     try {
+        $ErrorActionPreference = 'Continue'
         $raw = "$(& aws --version 2>&1)"
+        $exitCode = $LASTEXITCODE
     } catch {
         return [PSCustomObject]@{ Ok = $false; Text = 'AWS CLI not found - version 2 is required' }
+    } finally {
+        $ErrorActionPreference = $origEAP
     }
+    if ($exitCode -ne 0) { return [PSCustomObject]@{ Ok = $false; Text = "AWS CLI returned exit code $exitCode - version 2 is required" } }
     if ($raw -notmatch 'aws-cli/(\d+)') { return [PSCustomObject]@{ Ok = $true; Text = 'AWS CLI found' } }
     if ([int]$Matches[1] -lt 2) { return [PSCustomObject]@{ Ok = $false; Text = 'AWS CLI v1 found - version 2 is required (uninstall v1, it can stay first on PATH)' } }
     return [PSCustomObject]@{ Ok = $true; Text = ($raw -split ' ')[0] }
 }
 
 function Get-RequiredPrograms {
-    # WingetId '' = no winget package, only the page.
+    # Need: 'required' or 'recommended' (the tool works without it). WingetId '' = no winget package, only the page.
     $aws = Get-AwsCliStatus
 
     $ps = $PSVersionTable.PSVersion
@@ -39,18 +46,18 @@ function Get-RequiredPrograms {
     $browsers = @('Chrome', 'Edge' | Where-Object { Get-BrowserExecutable -BrowserName $_ })
     $kph = Test-KeePassHttpUp
     $keePass = $kph -or @("$env:ProgramFiles", "${env:ProgramFiles(x86)}" | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'KeePass Password Safe 2\KeePass.exe')) }).Count -gt 0
-    $forLogin = 'only for automatic SSO login'
+    $forLogin = ' (for automatic SSO login)'
 
     return @(
-        [PSCustomObject]@{ Name = 'AWS CLI v2'; Need = 'required'; Ok = $aws.Ok; Status = $aws.Text
+        [PSCustomObject]@{ Name = 'AWS CLI v2'; Need = 'required'; Use = ''; Ok = $aws.Ok; Status = $aws.Text
             WingetId = 'Amazon.AWSCLI'; Url = 'https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html' }
-        [PSCustomObject]@{ Name = 'PowerShell 7'; Need = 'recommended, faster'; Ok = $psOk; Status = $psText
+        [PSCustomObject]@{ Name = 'PowerShell 7'; Need = 'required'; Use = ''; Ok = $psOk; Status = $psText
             WingetId = 'Microsoft.PowerShell'; Url = 'https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell-on-windows' }
-        [PSCustomObject]@{ Name = 'Chrome or Edge'; Need = $forLogin; Ok = $browsers.Count -gt 0; Status = $(if ($browsers.Count) { $browsers -join ', ' } else { 'not found' })
+        [PSCustomObject]@{ Name = 'Chrome or Edge'; Need = 'recommended'; Use = $forLogin; Ok = $browsers.Count -gt 0; Status = $(if ($browsers.Count) { $browsers -join ', ' } else { 'not found' })
             WingetId = 'Google.Chrome'; Url = 'https://www.google.com/chrome/' }
-        [PSCustomObject]@{ Name = 'KeePass 2'; Need = $forLogin; Ok = $keePass; Status = $(if ($keePass) { 'found' } else { 'not found (a portable copy is seen only while it runs with KeePassHttp)' })
+        [PSCustomObject]@{ Name = 'KeePass 2'; Need = 'recommended'; Use = $forLogin; Ok = $keePass; Status = $(if ($keePass) { 'found' } else { 'not found (a portable copy is seen only while it runs with KeePassHttp)' })
             WingetId = 'DominikReichl.KeePass'; Url = 'https://keepass.info/download.html' }
-        [PSCustomObject]@{ Name = 'KeePassHttp plugin'; Need = $forLogin; Ok = $kph; Status = $(if ($kph) { 'answers' } else { 'no answer: KeePass closed or locked, or the plugin is not installed' })
+        [PSCustomObject]@{ Name = 'KeePassHttp plugin'; Need = 'recommended'; Use = $forLogin; Ok = $kph; Status = $(if ($kph) { 'answers' } else { 'no answer: KeePass closed or locked, or the plugin is not installed' })
             WingetId = ''; Url = 'https://github.com/pfn/keepasshttp' }
     )
 }
@@ -123,24 +130,30 @@ function Show-RequiredPrograms {
     while ($true) {
         $all = @(Get-RequiredPrograms)
         $missing = @($all | Where-Object { -not $_.Ok })
-        Write-Host ""
-        Write-Host "  Required programs" -ForegroundColor Cyan
-        Write-Host "  -----------------" -ForegroundColor DarkGray
         $n = 0
-        foreach ($p in $all) {
-            if ($p.Ok) {
-                Write-Host "  [OK] $($p.Name) ($($p.Need)) - $($p.Status)" -ForegroundColor Green
-            } else {
-                $n++
-                Write-Host "  [$n]  $($p.Name) ($($p.Need)) - $($p.Status)" -ForegroundColor $(if ($p.Need -eq 'required') { 'Red' } else { 'Yellow' })
+        foreach ($need in 'required', 'recommended') {
+            Write-Host ""
+            Write-Host $(if ($need -eq 'required') { '  Required programs' } else { '  Recommended (not necessary)' }) -ForegroundColor Cyan
+            Write-Host "  -----------------" -ForegroundColor DarkGray
+            foreach ($p in @($all | Where-Object { $_.Need -eq $need })) {
+                if ($p.Ok) {
+                    Write-Host "  [OK] $($p.Name)$($p.Use) - $($p.Status)" -ForegroundColor Green
+                } else {
+                    $n++   # same order as $missing: required programs come first in the list
+                    Write-Host "  [$n]  $($p.Name)$($p.Use) - $($p.Status)" -ForegroundColor $(if ($need -eq 'required') { 'Yellow' } else { 'Gray' })
+                }
+            }
+            if ($need -eq 'required' -and -not @($missing | Where-Object { $_.Need -eq 'required' }).Count) {
+                Write-Host "  All required programs are installed." -ForegroundColor Green
             }
         }
+        Write-Host ""
         if (-not $missing.Count) {
             Write-Host "  Nothing is missing." -ForegroundColor Green
             Read-Host "Press Enter to go back" | Out-Null
             return
         }
-        $answer = "$(Read-Host "Number of a missing program to install or download (Enter = back)")".Trim()
+        $answer = "$(Read-Host "Number of a program to install or download (Enter = back)")".Trim()
         if (-not $answer) { return }
         $i = $answer -as [int]
         if ($i -lt 1 -or $i -gt $missing.Count) {
@@ -175,7 +188,7 @@ function Test-StartupDependencies {
     if ($psVer.Major -ge 7) {
         Write-Host "  [OK] PowerShell $($psVer.ToString())" -ForegroundColor Green
     } elseif ($psVer.Major -ge 5) {
-        Write-Host "  [OK] PowerShell $($psVer.ToString())  (PowerShell 7 recommended: Settings -> Required programs)" -ForegroundColor Yellow
+        Write-Host "  [OK] PowerShell $($psVer.ToString())  (PowerShell 7 needed for full speed: Settings -> Required programs)" -ForegroundColor Yellow
     } else {
         Write-Host "  [!!] PowerShell $($psVer.ToString()) is not supported — please upgrade to 5.1 or 7+." -ForegroundColor Red
         $critical = $false

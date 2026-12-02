@@ -110,7 +110,7 @@ function Save-UserSettings {
     param([string]$Path = $script:SettingsPath)
     try {
         # SsoKeePassHints, SnagviewMap and PatchingEnvPatterns are written back as well - without them, saving any setting would drop what the user keeps here.
-        [ordered]@{
+        $jsonOut = [ordered]@{
             SsoAutomation   = [bool]$Global:Config.SsoAutomation
             SsoBrowser      = "$($Global:Config.SsoBrowser)"; SsoPasskey = "$($Global:Config.SsoPasskey)"   # SsoPasskey is checked when used (Get-SsoPasskeyChoice)
             WindowMode      = "$($Global:Config.WindowMode)"
@@ -120,7 +120,8 @@ function Save-UserSettings {
             MaxPatchPerDay  = $Global:Config.MaxPatchPerDay   # checked when used (Get-MinorSheetMaxPerDay, default 3)
             SnagviewMap     = $Global:Config.SnagviewMap
             PatchingEnvPatterns = $Global:Config.PatchingEnvPatterns
-        } | ConvertTo-Json | Set-Content -Path $Path -Encoding UTF8 -ErrorAction Stop
+        } | ConvertTo-Json
+        Write-AtomicTextFile -Path $Path -Text ($jsonOut + [Environment]::NewLine)
         return $true
     } catch {
         Write-Host "Settings Warning: cannot save '$Path' ($($_.Exception.Message)) - the change lasts only for this session." -ForegroundColor Yellow
@@ -129,6 +130,30 @@ function Save-UserSettings {
     }
 }
 Import-UserSettings
+
+function global:Write-RdsIgnored {
+    <#
+    .DESCRIPTION
+    A failure the tool chooses to carry on past is written to the daily log (file only), not dropped silently
+    (PSAvoidUsingEmptyCatchBlock). Safe in runspaces and thread jobs where Write-Log is not defined.
+    #>
+    param($ErrorRecord)
+    try {
+        if (Get-Command Write-Log -ErrorAction SilentlyContinue) {
+            $where = if ($ErrorRecord -and $ErrorRecord.InvocationInfo) { [string]$ErrorRecord.InvocationInfo.MyCommand.Name } else { '' }
+            $what = if ($ErrorRecord -and $ErrorRecord.Exception) { [string]$ErrorRecord.Exception.Message } else { '' }
+            # each distinct failure is written once per session (a redraw or poll that keeps failing must not flood the log)
+            if ($null -eq $global:RdsIgnoredSeen) { $global:RdsIgnoredSeen = @{} }
+            $key = $where + '|' + $what
+            if (-not $global:RdsIgnoredSeen.ContainsKey($key)) {
+                $global:RdsIgnoredSeen[$key] = 1
+                Write-Log ("[ignored] " + $where + ": " + $what) -NoConsole
+            } else {
+                $global:RdsIgnoredSeen[$key] = 1 + [int]$global:RdsIgnoredSeen[$key]
+            }
+        }
+    } catch { $null = $_ }
+}
 
 try { $Host.UI.RawUI.WindowTitle = $Global:Config.WindowTitle } catch { Write-RdsIgnored $_ }
 $ErrorActionPreference = "Stop"
@@ -286,30 +311,6 @@ function global:Get-LogFilePath {
     return Join-Path $global:LogDir $name
 }
 
-function global:Write-RdsIgnored {
-    <#
-    .DESCRIPTION
-    A failure the tool chooses to carry on past is written to the daily log (file only), not dropped silently
-    (PSAvoidUsingEmptyCatchBlock). Safe in runspaces and thread jobs where Write-Log is not defined.
-    #>
-    param($ErrorRecord)
-    try {
-        if (Get-Command Write-Log -ErrorAction SilentlyContinue) {
-            $where = if ($ErrorRecord -and $ErrorRecord.InvocationInfo) { [string]$ErrorRecord.InvocationInfo.MyCommand.Name } else { '' }
-            $what = if ($ErrorRecord -and $ErrorRecord.Exception) { [string]$ErrorRecord.Exception.Message } else { '' }
-            # each distinct failure is written once per session (a redraw or poll that keeps failing must not flood the log)
-            if ($null -eq $global:RdsIgnoredSeen) { $global:RdsIgnoredSeen = @{} }
-            $key = $where + '|' + $what
-            if (-not $global:RdsIgnoredSeen.ContainsKey($key)) {
-                $global:RdsIgnoredSeen[$key] = 1
-                Write-Log ("[ignored] " + $where + ": " + $what) -NoConsole
-            } else {
-                $global:RdsIgnoredSeen[$key] = 1 + [int]$global:RdsIgnoredSeen[$key]
-            }
-        }
-    } catch { $null = $_ }
-}
-
 function Write-Log {
     param (
         [string]$Message,
@@ -354,10 +355,20 @@ function global:Invoke-LogRetention {
         if (-not (Test-Path $global:LogDir)) { return }
         $prefix = ([string]$Global:Config.LogFileFormat -split '\{0', 2)[0]
         $prefix = Split-Path -Leaf $prefix
-        if ($logDays -gt 0 -and $prefix) {
+        if ($logDays -gt 0) {
             $cut = (Get-Date).AddDays(-$logDays)
-            Get-ChildItem -Path $global:LogDir -Filter "$prefix*" -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.LastWriteTime -lt $cut } | Remove-Item -Force -ErrorAction SilentlyContinue
+            $patterns = @('aws_calls_*.jsonl', 'lag_*.jsonl', 'switchover_*.json')
+            if ($prefix) { $patterns = @("$prefix*") + $patterns }
+            foreach ($pat in $patterns) {
+                Get-ChildItem -Path $global:LogDir -Filter $pat -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.LastWriteTime -lt $cut } | Remove-Item -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $cacheDir = Join-Path $global:LogDir 'cache'
+        if (Test-Path -LiteralPath $cacheDir) {
+            $cacheCut = (Get-Date).AddDays(-7)
+            Get-ChildItem -Path $cacheDir -Filter 'orderable_*.json' -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTime -lt $cacheCut } | Remove-Item -Force -ErrorAction SilentlyContinue
         }
         if ($auditDays -gt 0) {
             $cut = (Get-Date).AddDays(-$auditDays)
@@ -497,9 +508,9 @@ function global:Get-TextSha256 {
 }
 
 function global:Get-AuditChainHead {
-    # Hash of the last audit line of this file ('start' for an empty or new file). Cached per file for this session.
-    param([string]$Path)
-    if ($global:AuditChainHead -and $global:AuditChainHead.Path -eq $Path) { return $global:AuditChainHead.Hash }
+    # Hash of the last audit line of this file ('start' for an empty or new file). Cached per file unless -ForceRead.
+    param([string]$Path, [switch]$ForceRead)
+    if (-not $ForceRead -and $global:AuditChainHead -and $global:AuditChainHead.Path -eq $Path) { return $global:AuditChainHead.Hash }
     $last = $null
     if (Test-Path -LiteralPath $Path) {
         $lines = @([System.IO.File]::ReadAllLines($Path) | Where-Object { $_.Trim() })
@@ -511,15 +522,21 @@ function global:Get-AuditChainHead {
 }
 
 function global:Test-AuditChain {
-    # SEC2-11: $true when every line's 'prev' is the hash of the line before it (lines written before the chain
-    # existed have no 'prev' and are not checked).
+    # SEC2-11: $true when every line's 'prev' is the hash of the line before it (legacy lines before the chain
+    # started may omit 'prev', but once the chain has started every subsequent line must carry a valid 'prev').
     param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
     $prevLine = $null
+    $chainStarted = $false
     foreach ($line in @([System.IO.File]::ReadAllLines($Path) | Where-Object { $_.Trim() })) {
-        $e = ConvertFrom-Json -InputObject $line
-        if ($null -ne $e.prev) {
+        try { $e = ConvertFrom-Json -InputObject $line } catch { return $false }
+        $hasPrev = ($null -ne $e -and $null -ne $e.PSObject.Properties['prev'] -and -not [string]::IsNullOrWhiteSpace([string]$e.prev))
+        if ($hasPrev) {
+            $chainStarted = $true
             $expected = if ($prevLine) { Get-TextSha256 -Text $prevLine } else { 'start' }
             if ([string]$e.prev -ne $expected) { return $false }
+        } elseif ($chainStarted) {
+            return $false
         }
         $prevLine = $line
     }
@@ -538,6 +555,16 @@ function global:Get-AwsCallProfile {
     $i = [array]::IndexOf($a, '--profile')
     if ($i -ge 0 -and $i -lt $a.Count - 1) { return [string]$a[$i + 1] }
     return [string]$global:AWSProfile
+}
+
+function global:Get-AwsCallRegion {
+    # Region a CLI call runs in: the value after --region, otherwise the session override or 'profile-default'.
+    param([string[]]$Arguments)
+    $a = @($Arguments)
+    $i = [array]::IndexOf($a, '--region')
+    if ($i -ge 0 -and $i -lt $a.Count - 1 -and -not [string]::IsNullOrWhiteSpace($a[$i + 1])) { return [string]$a[$i + 1] }
+    if ($global:AWSRegion) { return [string]$global:AWSRegion }
+    return 'profile-default'
 }
 
 function global:Get-RdsDeleteArguments {
@@ -606,7 +633,7 @@ function global:Invoke-ParallelAws {
     stdout and stderr apart; the caller has already passed Test-AwsMutationGate, writes the audit entries
     and retries temporary errors (see Invoke-RdsSnapCreateTasksParallel). Returns Index, Exit, Out, Err. -ProgressText: percent line while running.
     #>
-    param([object[]]$Jobs, [int]$ThrottleLimit = 10, [string]$ProgressText = '')
+    param([object[]]$Jobs, [int]$ThrottleLimit = 10, [string]$ProgressText = '', [int]$TimeoutSeconds = 0)
     $list = @($Jobs | Where-Object { $_ })
     if ($list.Count -eq 0) { return @() }
     $worker = @'
@@ -625,17 +652,35 @@ foreach ($l in @($lines)) {
     $pool.Open()
     $running = New-Object System.Collections.Generic.List[object]
     $results = New-Object System.Collections.Generic.List[object]
+    $deadline = if ($TimeoutSeconds -gt 0) { [DateTime]::UtcNow.AddSeconds($TimeoutSeconds) } else { $null }
     try {
         foreach ($j in $list) {
+            $a = @($j.Args | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+            if ($a -notcontains '--no-cli-pager') { $a += '--no-cli-pager' }
             $ps = [System.Management.Automation.PowerShell]::Create()
             $ps.RunspacePool = $pool
-            [void]$ps.AddScript($worker).AddParameter('AwsArgs', [string[]]$j.Args)
+            [void]$ps.AddScript($worker).AddParameter('AwsArgs', [string[]]$a)
             $running.Add([PSCustomObject]@{ Index = $j.Index; Ps = $ps; Handle = $ps.BeginInvoke() })
         }
-        if ($ProgressText) { $last = -1; $n = $running.Count   # one line redrawn in place: "<text> ( nn%)"
-            do { $done = @($running | Where-Object { $_.Handle.IsCompleted }).Count; $pct = [int][math]::Floor(100 * $done / $n); if ($pct -ne $last) { Write-Host ("`r  {0}{1} ({2,3}%)" -f (Format-RdsOverallBar $pct), $ProgressText, $pct) -NoNewline -ForegroundColor DarkGray; $last = $pct }; if ($done -lt $n) { [System.Threading.Thread]::Sleep(150) } } while ($done -lt $n)
-            Write-Host '' }
+        if ($ProgressText -or $deadline) {
+            $last = -1; $n = $running.Count
+            do {
+                $done = @($running | Where-Object { $_.Handle.IsCompleted }).Count
+                if ($ProgressText) {
+                    $pct = [int][math]::Floor(100 * $done / $n)
+                    if ($pct -ne $last) { Write-Host ("`r  {0}{1} ({2,3}%)" -f (Format-RdsOverallBar $pct), $ProgressText, $pct) -NoNewline -ForegroundColor DarkGray; $last = $pct }
+                }
+                if ($deadline -and [DateTime]::UtcNow -ge $deadline) { break }
+                if ($done -lt $n) { [System.Threading.Thread]::Sleep(150) }
+            } while ($done -lt $n)
+            if ($ProgressText) { Write-Host '' }
+        }
         foreach ($r in $running) {
+            if ($deadline -and -not $r.Handle.IsCompleted) {
+                try { $r.Ps.BeginStop($null, $null) | Out-Null } catch { $null = $_ }
+                $results.Add([PSCustomObject]@{ Index = $r.Index; Exit = 124; Out = ''; Err = "Timed out after $TimeoutSeconds s" })
+                continue
+            }
             $out = @($r.Ps.EndInvoke($r.Handle))
             if ($out.Count -gt 0 -and $out[0]) {
                 $results.Add([PSCustomObject]@{ Index = $r.Index; Exit = [int]$out[0].Exit; Out = [string]$out[0].Out; Err = [string]$out[0].Err })
@@ -669,24 +714,42 @@ function global:Write-AuditLog {
         [string]$AwsProfile = ''
     )
     try {
+        $effProfile = if ($AwsProfile) { $AwsProfile } else { Get-AwsCallProfile -Arguments $Arguments }
+        $effAccount = if ($effProfile -and $global:AWSProfile -and $effProfile -ne $global:AWSProfile) { 'other-profile' } else { $global:AWSAccountId }
+        $effRegion  = Get-AwsCallRegion -Arguments $Arguments
         $entry = [ordered]@{
             ts      = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz', [System.Globalization.CultureInfo]::InvariantCulture)
             user    = [Environment]::UserName
             host    = [Environment]::MachineName
-            profile = $(if ($AwsProfile) { $AwsProfile } else { $global:AWSProfile })
-            account = $global:AWSAccountId
-            region  = $(if ($global:AWSRegion) { $global:AWSRegion } else { 'profile-default' })
+            profile = $effProfile
+            account = $effAccount
+            region  = $effRegion
             command = (Format-AwsCommand -Arguments $Arguments)
             result  = $Result
             id      = $Id
             message = $(if ($Message.Length -gt 600) { $Message.Substring(0, 600) } else { $Message })
         }
-        # SEC2-11: 'prev' links every line to the one before it (sha256 of that line), so an edited or removed line breaks the chain
+        # SEC2-11: 'prev' links every line to the one before it (sha256 of that line), serialized via cross-process lock
         $path = Join-Path $global:LogDir ("audit_{0:yyyyMM}.jsonl" -f (Get-Date))
-        $entry['prev'] = Get-AuditChainHead -Path $path
-        $line = ([PSCustomObject]$entry | ConvertTo-Json -Compress -Depth 3)
-        Add-TextLine -Path $path -Text ($line + "`n")
-        $global:AuditChainHead = @{ Path = $path; Hash = (Get-TextSha256 -Text $line) }
+        $lockPath = $path + '.lock'
+        $lockStream = $null
+        $deadline = [DateTime]::UtcNow.AddMilliseconds(3000)
+        while ($null -eq $lockStream) {
+            try {
+                $lockStream = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            } catch [System.IO.IOException] {
+                if ([DateTime]::UtcNow -ge $deadline) { throw }
+                Start-Sleep -Milliseconds 25
+            }
+        }
+        try {
+            $entry['prev'] = Get-AuditChainHead -Path $path -ForceRead
+            $line = ([PSCustomObject]$entry | ConvertTo-Json -Compress -Depth 3)
+            Add-TextLine -Path $path -Text ($line + "`n")
+            $global:AuditChainHead = @{ Path = $path; Hash = (Get-TextSha256 -Text $line) }
+        } finally {
+            if ($lockStream) { try { $lockStream.Dispose() } catch { $null = $_ } }
+        }
     } catch {
         if (-not $global:AuditWriteWarned) {
             $global:AuditWriteWarned = $true
@@ -736,7 +799,7 @@ function Invoke-AWS-WithRetry {
     if ($isMutating -and $global:DryRun) {
         Write-Log "[DRY-RUN] $(Format-AwsCommand -Arguments $finalArgs)" -ForegroundColor Magenta
         Add-RdsRunbookStep -Arguments $finalArgs   # R4: the runbook of this dry run
-        if (-not $NoAudit) { Write-AuditLog -Arguments $finalArgs -Result 'DRY-RUN' }
+        if (-not $NoAudit) { Write-AuditLog -Arguments $finalArgs -Result 'DRY-RUN' -AwsProfile (Get-AwsCallProfile -Arguments $finalArgs) }
         return @()
     }
     # Read-only profile and PROD without audit (CORE-7): the same gate the parallel fan-outs call (W-1).
@@ -835,166 +898,4 @@ function global:Invoke-AwsJson {
     $json = (@($out) -join "`n").Trim()
     if ([string]::IsNullOrWhiteSpace($json)) { return $null }
     return ($json | ConvertFrom-Json)
-}
-
-function Get-TimeStamp {
-    return Get-Date -Format "yyyyMMdd-HHmm"
-}
-# --- SAFETY GUARDS FOR MUTATING OPERATIONS ---
-# Environment class of the active profile, derived from the custom 'env' / 'type' keys in ~/.aws/config:
-#   RO      - type = ro / readonly (or, when 'type' is missing, a profile name like *-ro-*)
-#   NONPROD - env looks like dev/int/test/qa/uat/pre/stg/sandbox...
-#   PROD    - everything else, INCLUDING a missing 'env' (fail-safe: unknown is treated as production)
-
-$script:NonProdEnvRegex = '(?i)^(dev|develop|development|int|integration|test|tst|qa|uat|sit|pre|preprod|pre-prod|stg|stage|staging|sandbox|sbx|nonprod|non-prod|np|demo|lab|perf|poc)([-_ ]|\d|$)'
-$script:ReadOnlyTypeRegex = '(?i)^(ro|readonly|read-only)$'
-$script:ReadOnlyNameRegex = '(?i)(^|[-_])(ro|readonly)($|[-_])'
-
-function global:Get-ProfileMetadata {
-    param([string]$ProfileName = $global:AWSProfile)
-    # The metadata was filled only by the profile picker: a profile chosen any other way (saved/last profile, CLI,
-    # cache reset) showed '? / ? -> PROD' although ~/.aws/config has env/type. Load it lazily from the config.
-    if ($ProfileName -and -not $global:AWSConfigMetadata) {
-        try {
-            if (-not $global:AWSConfigDataCache) { $global:AWSConfigDataCache = Get-AWSConfigData }
-            $global:AWSConfigMetadata = $global:AWSConfigDataCache.Metadata
-        } catch { Write-RdsIgnored $_ }
-    }
-    if ($ProfileName -and $global:AWSConfigMetadata -and $global:AWSConfigMetadata.ContainsKey($ProfileName)) {
-        return $global:AWSConfigMetadata[$ProfileName]
-    }
-    return $null
-}
-
-function global:Get-ProfileEnvironmentClass {
-    <#
-    .DESCRIPTION
-    Returns 'RO', 'NONPROD' or 'PROD' for a profile. Pass -Type/-Env to classify explicit values
-    (profile picker), otherwise the metadata parsed from ~/.aws/config is used.
-    #>
-    param(
-        [string]$ProfileName = $global:AWSProfile,
-        [AllowEmptyString()][AllowNull()][string]$Type,
-        [AllowEmptyString()][AllowNull()][string]$Env
-    )
-    if (-not $PSBoundParameters.ContainsKey('Type') -and -not $PSBoundParameters.ContainsKey('Env')) {
-        $meta = Get-ProfileMetadata -ProfileName $ProfileName
-        if ($meta) { $Type = $meta['Type']; $Env = $meta['Env'] }
-    }
-    if ($Type -and $Type -ne '?') {
-        if ($Type -match $script:ReadOnlyTypeRegex) { return 'RO' }
-    } elseif ($ProfileName -match $script:ReadOnlyNameRegex) {
-        return 'RO'
-    }
-    if ($Env -and $Env -ne '?' -and $Env -match $script:NonProdEnvRegex) { return 'NONPROD' }
-    return 'PROD'
-}
-
-function Get-ProfileColor {
-    param (
-        [string]$ProfileName,
-        [string]$Type,
-        [string]$Env
-    )
-    switch (Get-ProfileEnvironmentClass -ProfileName $ProfileName -Type $Type -Env $Env) {
-        'RO'      { return 'Green' }
-        'NONPROD' { return 'DarkYellow' }   # Orange
-        default   { return 'Red' }
-    }
-}
-
-function global:Test-ReadOnlyProfile {
-    param([string]$ProfileName = $global:AWSProfile)
-    return ((Get-ProfileEnvironmentClass -ProfileName $ProfileName) -eq 'RO')
-}
-
-function global:Assert-WritableProfile {
-    <#
-    .DESCRIPTION
-    Call before any mutating operation. Returns $false (and prints why) when the active profile is
-    read-only. Dry-run mode is allowed on read-only profiles because nothing is executed.
-    Usage:  if (-not (Assert-WritableProfile 'Delete instance')) { Read-Host 'Press Enter to menu...'; return }
-    #>
-    param([string]$Action = 'This operation')
-    if ($global:DryRun) { return $true }
-    if (Test-ReadOnlyProfile) {
-        Write-Host ""
-        Write-Host "[BLOCKED] $Action is not allowed: profile '$($global:AWSProfile)' is read-only (type = ro)." -ForegroundColor Red
-        Write-Host "Switch to a read-write profile (F1) or turn on Dry-run mode to preview the commands." -ForegroundColor Yellow
-        return $false
-    }
-    return $true
-}
-
-function global:Get-EnvironmentClassColor {
-    param([string]$Class = (Get-ProfileEnvironmentClass))
-    switch ($Class) { 'RO' { 'Green' } 'NONPROD' { 'DarkYellow' } default { 'Red' } }
-}
-
-function global:Show-ActionContext {
-    <#
-    .DESCRIPTION
-    Prints WHERE an action will run (profile, environment class, account, region, dry-run).
-    Shown by Confirm-CriticalAction - call it directly on confirmation screens that use their own prompt.
-    #>
-    $cls = Get-ProfileEnvironmentClass
-    $color = Get-EnvironmentClassColor -Class $cls
-    $acct = if ($global:AWSAccountId) { $global:AWSAccountId } else { 'unknown' }
-    $region = Get-EffectiveRegion
-    Write-Host ""
-    Write-Host ("  Profile : {0}  [{1}]" -f $global:AWSProfile, $cls) -ForegroundColor $color
-    Write-Host ("  Account : {0}" -f $acct) -ForegroundColor $color
-    Write-Host ("  Region  : {0}" -f $(if ($region) { $region } else { 'unknown' })) -ForegroundColor $color
-    if ($global:DryRun) {
-        Write-Host "  Mode    : DRY-RUN - commands are printed and audited, nothing is changed" -ForegroundColor Magenta
-    }
-}
-
-function global:Confirm-CriticalAction {
-    <#
-    .DESCRIPTION
-    Typed confirmation for destructive/critical operations. Shows the action context first.
-      - PROD profile (or -RequireResourceName): the user types the resource identifier
-        (single resource) or "<PHRASE> <count>" (several resources).
-      - otherwise: the user types the phrase (default: the action word, e.g. DELETE).
-    Resource identifiers are compared case-insensitively, phrases case-sensitively unless -CaseInsensitive.
-    Returns $true only on an exact match.
-    #>
-    param(
-        [Parameter(Mandatory = $true)][string]$Action,
-        [string[]]$Resources = @(),
-        [string]$Phrase,
-        [switch]$RequireResourceName,
-        [switch]$CaseInsensitive
-    )
-    if (-not $Phrase) { $Phrase = $Action.ToUpper() }
-    $res = @($Resources | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    Show-ActionContext
-    if ($res.Count -gt 0) {
-        $shown = if ($res.Count -le 10) { $res -join ', ' } else { (($res | Select-Object -First 10) -join ', ') + " ... (+$($res.Count - 10) more)" }
-        Write-Host "  Target  : $shown" -ForegroundColor White
-    }
-    Write-Host ""
-    $isProd = (Get-ProfileEnvironmentClass) -eq 'PROD'
-    $byName = ($isProd -or $RequireResourceName) -and $res.Count -gt 0
-    if ($byName -and $res.Count -eq 1) {
-        $expected = $res[0]
-        $prompt = "Type the resource name '$expected' to confirm $Action"
-        $resp = "$(Read-Host $prompt)".Trim()
-        $ok = ($resp -ieq $expected)
-    } elseif ($byName) {
-        $expected = "$Phrase $($res.Count)"
-        $prompt = "Type '$expected' to confirm $Action of $($res.Count) resources"
-        $resp = "$(Read-Host $prompt)".Trim()
-        $ok = if ($CaseInsensitive) { $resp -ieq $expected } else { $resp -ceq $expected }
-    } else {
-        $expected = $Phrase
-        $resp = "$(Read-Host "Type '$Phrase' to confirm")".Trim()
-        $ok = if ($CaseInsensitive) { $resp -ieq $expected } else { $resp -ceq $expected }
-    }
-    if (-not $ok) {
-        if ($resp) { Write-Host "  Expected '$expected', got '$resp' - cancelled." -ForegroundColor Yellow }
-        else { Write-Host "  Cancelled." -ForegroundColor Yellow }
-    }
-    return $ok
 }

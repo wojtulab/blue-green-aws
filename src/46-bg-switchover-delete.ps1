@@ -160,12 +160,19 @@ function Read-BGSwFinalSnapshotChoice {
         if ($resp -eq '') { break }
         if ($resp -ceq 'SKIP') {
             Write-Host "  NO final snapshot will be taken - the data of '$Id' cannot be restored from a final snapshot." -ForegroundColor Red
+            if ($Type -eq 'cluster') {
+                # DBA-16: Aurora cluster delete still takes a pre-delete cluster snapshot (1 slot)
+                if (-not (Confirm-SnapshotQuota -ClusterSlots 1)) {
+                    Write-Host "  Cancelled (manual snapshot quota)." -ForegroundColor Yellow
+                    return [PSCustomObject]@{ Proceed = $false; SnapshotId = $null }
+                }
+            }
             return [PSCustomObject]@{ Proceed = $true; SnapshotId = $null }
         }
         if ($resp -ieq 'q') { return [PSCustomObject]@{ Proceed = $false; SnapshotId = $null } }
         Write-Host "  Type exactly SKIP (upper case) to skip the snapshot, Q to cancel, or press Enter to keep it." -ForegroundColor Yellow
     }
-    if ($Type -eq 'cluster') { $ok = Confirm-SnapshotQuota -ClusterSlots 1 } else { $ok = Confirm-SnapshotQuota -InstanceSlots 1 }
+    if ($Type -eq 'cluster') { $ok = Confirm-SnapshotQuota -ClusterSlots 2 } else { $ok = Confirm-SnapshotQuota -InstanceSlots 1 }
     if (-not $ok) {
         Write-Host "  Cancelled (manual snapshot quota)." -ForegroundColor Yellow
         return [PSCustomObject]@{ Proceed = $false; SnapshotId = $null }
@@ -249,7 +256,9 @@ function Remove-BGSwMember {
 
     if (-not $failure -and $isCluster) {
         # DBA-16: a manual cluster snapshot first, available before any member is deleted; a failure deletes nothing
-        $preDelSnap = "pre-delete-$(("$Id").ToLowerInvariant() -replace '[^a-z0-9]+', '-')-$((Get-Date).ToString('yyyyMMdd-HHmm'))"
+        $safeId = (("$Id").ToLowerInvariant() -replace '[^a-z0-9]+', '-').Trim('-')
+        if (-not $safeId) { $safeId = 'cluster' }
+        $preDelSnap = "pre-delete-$safeId-$((Get-Date).ToString('yyyyMMdd-HHmm'))"
         if ($preDelSnap.Length -gt 63) { $preDelSnap = $preDelSnap.Substring(0, 63).TrimEnd('-') }
         try {
             Invoke-AWS-WithRetry -Arguments @("rds", "create-db-cluster-snapshot", "--db-cluster-identifier", $Id, "--db-cluster-snapshot-identifier", $preDelSnap, "--profile", $global:AWSProfile) | Out-Null

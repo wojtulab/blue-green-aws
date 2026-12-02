@@ -42,7 +42,11 @@
             # --- input: keys only change in-memory state ---
             $hasKey = $false
             try { $hasKey = [Console]::KeyAvailable } catch { $hasKey = $false }
-            if (-not $hasKey) { Start-Sleep -Milliseconds 100; continue }
+            if (-not $hasKey) {
+                try { if (Invoke-BGWatcherTick) { $dirty = $true } } catch { Write-RdsIgnored $_ }
+                Start-Sleep -Milliseconds 100
+                continue
+            }
             $k = [Console]::ReadKey($true)
             switch (Invoke-MonitorKey -State $state -Key $k) {
                 'Exit'    { return }
@@ -147,9 +151,10 @@ function Set-RDSMonitoringTag-Interactive {
             $tagVal   = Get-MonitoringTagValue -TagList $_.TagList
             $tagColor = if ($tagVal -eq "ENABLE") { "Green" } elseif ($tagVal -eq "DISABLE") { "Red" } else { "DarkGray" }
             $tagLabel = if ($tagVal) { $tagVal } else { "---" }
-            $tagStr   = Get-AnsiString ("{0,-10}" -f $tagLabel) -Color $tagColor
-            $status   = Get-AnsiString "$($_.DBInstanceStatus)" -Color $(if ($_.DBInstanceStatus -eq "available") { "Green" } elseif ($_.DBInstanceStatus -match "stop") { "DarkYellow" } else { "Yellow" })
-            "  {0,-45} {1} {2}" -f $_.DBInstanceIdentifier, $tagStr, $status
+            [PSCustomObject]@{
+                Label = ("  {0,-45} {1,-10} {2}" -f $_.DBInstanceIdentifier, $tagLabel, $_.DBInstanceStatus)
+                Color = $tagColor
+            }
         })
 
         $raw = Invoke-InteractiveViewportSelection `

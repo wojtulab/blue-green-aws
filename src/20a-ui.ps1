@@ -404,7 +404,7 @@ function global:ConvertTo-ExportHtml {
   $('csv').addEventListener('click', () => {
     const picked = rows.filter(r => r.cells[0].firstChild.checked), src = picked.length ? picked : rows.filter(r => !r.hidden);
     const cols = []; for (let i = 1; i < n; i++) if (!hid.has(i)) cols.push(i);
-    const guard = s => (/^[=+\-@\t\r]/.test(s) && !/^[+-]?\d+([.,]\d+)?([eE][+-]?\d+)?$/.test(s)) ? "'" + s : s;
+    const guard = s => (/^[=+\-@\t\r\n]/.test(s) && !/^[+-]?\d+([.,]\d+)?([eE][+-]?\d+)?$/.test(s)) ? "'" + s : s;
     const q = s => '"' + guard(String(s)).replace(/"/g, '""') + '"';
     const csv = [cols.map(i => q(names[i]))].concat(src.map(r => cols.map(i => q(r.cells[i].dataset.v)))).map(l => l.join(',')).join('\r\n');
     const a = el('a'); a.href = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv' })); a.download = document.title + '-selected.csv'; a.click();
@@ -415,6 +415,89 @@ function global:ConvertTo-ExportHtml {
 '@)
     [void]$htmlSb.AppendLine("</body></html>")
     return $htmlSb.ToString()
+}
+
+function global:Get-XlsxColumnName {
+    param([int]$Index)   # 0 -> A
+    $s = ''
+    $i = $Index + 1
+    while ($i -gt 0) { $m = ($i - 1) % 26; $s = [char](65 + $m) + $s; $i = [int][Math]::Floor(($i - 1) / 26) }
+    return $s
+}
+
+function global:ConvertTo-XmlText {
+    param([string]$Text)
+    $t = [regex]::Replace("$Text", '[\x00-\x08\x0B\x0C\x0E-\x1F]', '')
+    return [System.Security.SecurityElement]::Escape($t)
+}
+
+function global:Write-SimpleXlsx {
+    <#
+    .DESCRIPTION
+    Minimal .xlsx (one sheet, every value stored as TEXT so 14.22 or 8.4.11 never turn into numbers or dates; bold
+    wrapped header, frozen). No Excel and no module needed. Rows: objects; columns taken from -Headers.
+    #>
+    param([string]$Path, [string[]]$Headers, [object[]]$Rows, [string]$SheetName = 'Sheet1', [string[]]$Labels = $Headers)
+    Add-Type -AssemblyName System.IO.Compression
+    $safeSheet = ([string]$SheetName -replace '[:\\/\?\*\[\]]', '_').Trim()
+    if (-not $safeSheet) { $safeSheet = 'Sheet1' }
+    if ($safeSheet.Length -gt 31) { $safeSheet = $safeSheet.Substring(0, 31) }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">')
+    [void]$sb.Append('<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>')
+    [void]$sb.Append('<cols>')
+    for ($c = 0; $c -lt $Headers.Count; $c++) {
+        $maxLen = ([string]$Labels[$c]).Length
+        foreach ($row in @($Rows | Select-Object -First 200)) {
+            $vl = ("$($row.($Headers[$c]))").Length
+            if ($vl -gt $maxLen) { $maxLen = $vl }
+        }
+        $w = [math]::Max(12, [math]::Min(48, $maxLen + 4))
+        [void]$sb.Append("<col min=""$($c + 1)"" max=""$($c + 1)"" width=""$w"" customWidth=""1""/>")
+    }
+    [void]$sb.Append('</cols><sheetData><row r="1">')
+    for ($c = 0; $c -lt $Headers.Count; $c++) {
+        [void]$sb.Append("<c r=""$(Get-XlsxColumnName $c)1"" s=""1"" t=""inlineStr""><is><t xml:space=""preserve"">$(ConvertTo-XmlText $Labels[$c])</t></is></c>")
+    }
+    [void]$sb.Append('</row>')
+    $r = 1
+    foreach ($row in @($Rows)) {
+        $r++
+        [void]$sb.Append("<row r=""$r"">")
+        for ($c = 0; $c -lt $Headers.Count; $c++) {
+            $v = "$($row.($Headers[$c]))"
+            if ($v -eq '') { continue }
+            [void]$sb.Append("<c r=""$(Get-XlsxColumnName $c)$r"" t=""inlineStr""><is><t xml:space=""preserve"">$(ConvertTo-XmlText $v)</t></is></c>")
+        }
+        [void]$sb.Append('</row>')
+    }
+    [void]$sb.Append('</sheetData></worksheet>')
+
+    $parts = [ordered]@{
+        '[Content_Types].xml'        = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>'
+        '_rels/.rels'                = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
+        'xl/workbook.xml'            = "<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?><workbook xmlns=""http://schemas.openxmlformats.org/spreadsheetml/2006/main"" xmlns:r=""http://schemas.openxmlformats.org/officeDocument/2006/relationships""><sheets><sheet name=""$(ConvertTo-XmlText $safeSheet)"" sheetId=""1"" r:id=""rId1""/></sheets></workbook>"
+        'xl/_rels/workbook.xml.rels' = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'
+        'xl/styles.xml'              = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>'
+        'xl/worksheets/sheet1.xml'   = $sb.ToString()
+    }
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $tmp = "$Path.tmp-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $fs = [System.IO.File]::Open($tmp, [System.IO.FileMode]::CreateNew)
+    try {
+        $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($name in $parts.Keys) {
+                $e = $zip.CreateEntry($name)
+                $w = New-Object System.IO.StreamWriter($e.Open(), $utf8)
+                try { $w.Write([string]$parts[$name]) } finally { $w.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    } finally { $fs.Dispose() }
+    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+    [System.IO.File]::Move($tmp, $Path)
 }
 
 function Export-Report {
@@ -438,7 +521,7 @@ function Export-Report {
 
     $global:LastExportReportPath = $null
     if (!$Data -or $Data.Count -eq 0) { return }
-    if ($Format -and @('CSV', 'HTML', 'JSON') -notcontains $Format) { throw "Export-Report: unknown format '$Format' (CSV, HTML or JSON)." }
+    if ($Format -and @('CSV', 'HTML', 'JSON', 'XLSX') -notcontains $Format) { throw "Export-Report: unknown format '$Format' (CSV, HTML, JSON or XLSX)." }
     if ($Format) { $Format = $Format.ToUpperInvariant() }
 
     if (-not $SkipPrompt) {
@@ -451,11 +534,13 @@ function Export-Report {
         Write-Host "1. CSV"
         Write-Host "2. HTML"
         Write-Host "3. JSON"
-        $choice = "$(Read-Host 'Select (1/2/3)')".Trim()
+        Write-Host "4. XLSX"
+        $choice = "$(Read-Host 'Select (1/2/3/4)')".Trim()
         switch ($choice) {
             '1' { $Format = 'CSV' }
             '2' { $Format = 'HTML' }
             '3' { $Format = 'JSON' }
+            '4' { $Format = 'XLSX' }
             default {
                 Write-Host "Invalid format. Export cancelled." -ForegroundColor Yellow
                 Read-Host "Press Enter to menu..." | Out-Null
@@ -463,7 +548,7 @@ function Export-Report {
             }
         }
     }
-    $ext = switch ($Format) { 'CSV' { '.csv' } 'HTML' { '.html' } default { '.json' } }
+    $ext = switch ($Format) { 'CSV' { '.csv' } 'HTML' { '.html' } 'XLSX' { '.xlsx' } default { '.json' } }
 
     $baseName = Get-ExportFileBaseName -DefaultFileName $DefaultFileName
     $defaultPath = Join-Path (Get-ExportReportsDirectory) "$baseName$ext"
@@ -495,6 +580,9 @@ function Export-Report {
         } elseif ($Format -eq 'HTML') {
             $html = ConvertTo-ExportHtml -Data $Data -Title $title -Columns $columns
             $written = Write-ExportTextFile -Path $Path -Text $html
+        } elseif ($Format -eq 'XLSX') {
+            Write-SimpleXlsx -Path $Path -Headers $columns -Rows $Data -SheetName $title
+            $written = [System.IO.Path]::GetFullPath($Path)
         } else {
             $json = ConvertTo-ExportJson -Data $Data
             $written = Write-ExportTextFile -Path $Path -Text $json

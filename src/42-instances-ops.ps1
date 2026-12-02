@@ -173,9 +173,11 @@ function Wait-InstOpsSnapshotsAvailable {
     if ($pending.Count -eq 0) { return $true }
     $start = Get-Date
     $errors = 0
-    Write-Host "Waiting for $($pending.Count) snapshot(s) to become 'available' (checked every $IntervalSeconds s, ESC = stop waiting)..." -ForegroundColor Cyan
+    $totalSnaps = $pending.Count
+    Write-Host "Waiting for $totalSnaps snapshot(s) to become 'available' (checked every $IntervalSeconds s, ESC = stop waiting)..." -ForegroundColor Cyan
     while ($true) {
         $still = @()
+        $pctSum = 0
         foreach ($s in $pending) {
             $status = $null
             try {
@@ -198,14 +200,24 @@ function Wait-InstOpsSnapshotsAvailable {
                 Write-Host "  $($s.Name): available" -ForegroundColor Green
             } elseif ($status -match '^(?i)(failed|error|deleted|deleting)$') {
                 Write-Host "  $($s.Name): $status - the snapshot will not become available." -ForegroundColor Red
+                try { Send-BGNotification -Title 'RDS Snapshot Failed' -Message "Snapshot '$($s.Name)' ended with status: $status" -Status 'FAILED' -Async } catch { Write-RdsIgnored $_ }
                 return $false
             } else {
                 Write-Host "  $($s.Name): $status ($pct%)" -ForegroundColor DarkGray
+                $pNum = 0
+                if ([int]::TryParse([string]$pct, [ref]$pNum)) { $pctSum += [math]::Max(0, [math]::Min(100, $pNum)) }
                 $still += $s
             }
         }
         $pending = $still
-        if ($pending.Count -eq 0) { return $true }
+        $doneCount = $totalSnaps - $pending.Count
+        if ($pending.Count -eq 0) {
+            try { Send-BGNotification -Title 'RDS Snapshots Ready' -Message "$totalSnaps snapshot(s) are now available." -Status 'AVAILABLE' -Async } catch { Write-RdsIgnored $_ }
+            return $true
+        }
+        $overallPct = [int][math]::Floor((($doneCount * 100) + $pctSum) / [math]::Max(1, $totalSnaps))
+        $filled = [int][math]::Floor($overallPct / 5)
+        Write-Host ("  Progress: [{0}{1}] {2,3}% ({3}/{4} ready)" -f ('#' * $filled), ('-' * (20 - $filled)), $overallPct, $doneCount, $totalSnaps) -ForegroundColor DarkCyan
         if (((Get-Date) - $start).TotalMinutes -ge $TimeoutMinutes) {
             Write-Host "Timed out after $TimeoutMinutes minutes." -ForegroundColor Yellow
             return $false
@@ -213,6 +225,7 @@ function Wait-InstOpsSnapshotsAvailable {
         $slices = [math]::Max(1, $IntervalSeconds * 4)
         for ($i = 0; $i -lt $slices; $i++) {
             if (Test-InstOpsEscPressed) { Write-Host "Wait skipped (ESC)." -ForegroundColor Yellow; return $false }
+            if (($i % 20) -eq 0) { try { Invoke-BGWatcherTick | Out-Null } catch { Write-RdsIgnored $_ } }
             Start-Sleep -Milliseconds 250
         }
     }
@@ -348,7 +361,7 @@ function Invoke-InstOpsMaintenanceApply {
 
     $retry = @()
     $profileClass = if ($global:AWSProfile) { Get-ProfileEnvironmentClass -ProfileName $global:AWSProfile } else { 'UNKNOWN' }
-    if ($PSVersionTable.PSVersion.Major -ge 7 -and $tasks.Count -gt 1 -and -not $global:DryRun -and $profileClass -ne 'PROD' -and -not (Test-ReadOnlyProfile)) {
+    if ($tasks.Count -gt 1 -and -not $global:DryRun -and $profileClass -ne 'PROD' -and -not (Test-ReadOnlyProfile)) {
         Write-Host "Applying $($tasks.Count) action(s) in parallel..." -ForegroundColor Cyan
         $gateError = $null
         try { Test-AwsMutationGate -Arguments $tasks[0].Args } catch { $gateError = $_.Exception.Message }
@@ -367,7 +380,10 @@ function Invoke-InstOpsMaintenanceApply {
         try {
             $env:AWS_MAX_ATTEMPTS = '1'
             $jobs = @($tasks | ForEach-Object { [PSCustomObject]@{ Index = $_.Key; Args = $_.Args } })
-            $raw = @(Invoke-ParallelAws -Jobs $jobs -ThrottleLimit 10)
+            $raw = @(Invoke-ParallelAws -Jobs $jobs -ThrottleLimit 10 -ProgressText "Applying $($tasks.Count) maintenance action(s)...")
+        } catch {
+            Write-Host "Parallel execution error: $($_.Exception.Message)" -ForegroundColor Red
+            $raw = @()
         } finally {
             $env:AWS_MAX_ATTEMPTS = $savedMaxAttempts
         }

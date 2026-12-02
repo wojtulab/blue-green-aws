@@ -382,7 +382,7 @@ function Invoke-RdsSnapCreateTasksParallel {
         return @($jobs | ForEach-Object { New-RdsSnapTaskResult -Task $_.Task -Status 'ERROR' -Msg 'No AWS profile selected' -Code 'NoProfile' -Kind 'Validation' })
     }
     $profileClass = Get-ProfileEnvironmentClass -ProfileName $global:AWSProfile
-    if ($global:DryRun -or $PSVersionTable.PSVersion.Major -lt 7 -or $profileClass -eq 'PROD' -or (Test-ReadOnlyProfile)) {
+    if ($global:DryRun -or $profileClass -eq 'PROD' -or (Test-ReadOnlyProfile)) {
         return @(Invoke-RdsSnapCreateTasks -Tasks $Tasks -Sequential)
     }
     try {
@@ -401,7 +401,7 @@ function Invoke-RdsSnapCreateTasksParallel {
     $savedMaxAttempts = $env:AWS_MAX_ATTEMPTS
     try {
         $env:AWS_MAX_ATTEMPTS = '1'
-        $raw = @(Invoke-ParallelAws -Jobs $jobs -ThrottleLimit $ThrottleLimit)
+        $raw = @(Invoke-ParallelAws -Jobs $jobs -ThrottleLimit $ThrottleLimit -ProgressText "Creating $($jobs.Count) snapshot(s)...")
     } catch {
         $d = Get-RdsSnapErrorDetail $_
         Write-Host "Parallel execution error: $($d.Message)" -ForegroundColor Red
@@ -449,7 +449,7 @@ function Invoke-RdsSnapCreateTasks {
     #>
     param([object[]]$Tasks, [switch]$Sequential)
     $list = @($Tasks | Where-Object { $_ })
-    if (-not $Sequential -and $list.Count -gt 1 -and $PSVersionTable.PSVersion.Major -ge 7) {
+    if (-not $Sequential -and $list.Count -gt 1) {
         return @(Invoke-RdsSnapCreateTasksParallel -Tasks $list)
     }
     $results = New-Object System.Collections.Generic.List[object]

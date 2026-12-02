@@ -158,8 +158,6 @@ function Show-RecentSnapshots {
     Show-ReportSnapshotList -First 5 -FileTag 'Snapshots'
 }
 
-# niespodzianka, a myslales ze znajdziesz tu ai?
-
 function Show-Last30DaysSnapshots {
     Show-ReportSnapshotList -Days 30 -FileTag 'Snapshots-30Days'
 }
@@ -217,7 +215,8 @@ function Show-BGReplicaLag {
     Write-Host "This resource:  $myId ($($pick.Role))" -ForegroundColor White
     Write-Host "Green:          $greenId ($(if ($green.Type) { $green.Type } else { '?' }))" -ForegroundColor White
     Write-Host "Replica Lag:    $lagText (CloudWatch $metric, last 10 min)" -ForegroundColor Cyan
-    if ($null -eq $lagRaw -and $green.Type -eq 'cluster') {
+    $lagVal = if ($lagInfo -and $null -ne $lagInfo.Value) { [math]::Round([double]$lagInfo.Value, 1) } else { $null }
+    if ($null -eq $lagVal -and $green.Type -eq 'cluster') {
         Write-Host "                (AuroraBinlogReplicaLag is published for Aurora MySQL only.)" -ForegroundColor DarkGray
     }
     Write-Host "-------------------------------------------------------------------"
@@ -228,7 +227,7 @@ function Show-BGReplicaLag {
         Source            = $foundBG.Source
         Green             = $greenId
         Metric            = $metric
-        ReplicaLagSeconds = $lag
+        ReplicaLagSeconds = $lagVal
     }
     Export-Report -Data @($exportObj) -DefaultFileName "ReplicaLag-$id"
 }
@@ -434,6 +433,7 @@ function global:Wait-DbLogFollowKey {
             $null = $_
         }
         }
+        if (($i % 20) -eq 0) { try { Invoke-BGWatcherTick | Out-Null } catch { Write-RdsIgnored $_ } }
         Start-Sleep -Milliseconds 100
     }
     return $false

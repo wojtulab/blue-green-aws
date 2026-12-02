@@ -253,6 +253,7 @@ function New-BGDeployment-Interactive {
         if ($plan.TargetFamily) { $pf.TargetFamily = $plan.TargetFamily }
         if ($plan.TargetParameterGroup) { $pf.TargetParameterGroupName = $plan.TargetParameterGroup }
         if ($plan.TargetClusterParameterGroup) { $pf.TargetClusterParameterGroupName = $plan.TargetClusterParameterGroup }
+        if ($plan.TargetInstanceClass) { $pf.TargetInstanceClass = $plan.TargetInstanceClass }
         $checks = @(Test-BGDeploymentPreflight @pf)
         Show-BGPreflightResults -Results $checks
         $cmdArgs = @(Get-BGCreateCommandArguments -Plan $plan)
@@ -351,6 +352,7 @@ function global:Test-BGDeploymentPreflight {
         [string]$TargetFamily,
         [string]$TargetParameterGroupName,
         [string]$TargetClusterParameterGroupName,
+        [string]$TargetInstanceClass,
         [object]$CachedInstance
     )
     $results = New-Object System.Collections.Generic.List[object]
@@ -650,7 +652,7 @@ function global:Test-BGDeploymentPreflight {
         # Deployment name: valid and unique
         # R1 (44c): requirement table, orderable class (DBO-8), documented Aurora limits (DBO-9)
         if ($inst) {
-            foreach ($r in @(Get-BGPreflightR1Results -Inst $inst -Cluster $cluster -Engine $engine -IsAurora:$isAurora -TargetEngineVersion $TargetEngineVersion)) { $results.Add($r) }
+            foreach ($r in @(Get-BGPreflightR1Results -Inst $inst -Cluster $cluster -Engine $engine -IsAurora:$isAurora -TargetEngineVersion $TargetEngineVersion -TargetInstanceClass $TargetInstanceClass)) { $results.Add($r) }
         }
         if ($PSBoundParameters.ContainsKey('DeploymentName')) {
             try {

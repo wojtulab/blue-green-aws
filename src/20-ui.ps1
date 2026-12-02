@@ -42,14 +42,20 @@ function global:Get-Header-Lines {
         $regionStr = if ($region) { $region } else { "?" }
         if ($global:AWSRegion) { $regionStr += " (override)" }
         $lines += Pad-Line (Get-AnsiString "   ACCOUNT: $acct | REGION: $regionStr" -Color Magenta) $Width
-        # Small hint while tracked deployments wait for a notification.
+        # Small hint while tracked deployments wait for a notification (mtime-cached to avoid parsing JSON on every keypress).
         try {
-            $cfgN = Get-BGNotificationConfig
-            $nActive = @(@(Get-TrackedBGDeployments) | Where-Object { -not (ConvertTo-BGTrackerBool $_.Notified) }).Count
-            if ($nActive -gt 0) {
+            $cfgStamp = if ($global:NotificationConfigPath -and (Test-Path -LiteralPath $global:NotificationConfigPath)) { (Get-Item -LiteralPath $global:NotificationConfigPath).LastWriteTimeUtc.Ticks } else { -1 }
+            $trkStamp = if ($global:TrackedDeploymentsPath -and (Test-Path -LiteralPath $global:TrackedDeploymentsPath)) { (Get-Item -LiteralPath $global:TrackedDeploymentsPath).LastWriteTimeUtc.Ticks } else { -1 }
+            $cacheKey = "$($global:NotificationConfigPath)|$cfgStamp|$($global:TrackedDeploymentsPath)|$trkStamp"
+            if (-not $script:HeaderNotifyCache -or $script:HeaderNotifyCache.Key -ne $cacheKey) {
+                $cfgN = Get-BGNotificationConfig
+                $nActive = @(@(Get-TrackedBGDeployments) | Where-Object { -not (ConvertTo-BGTrackerBool $_.Notified) }).Count
                 $how = @(@($(if ($cfgN.EnableDesktopToast) { 'toast' }), $(if ($cfgN.EnableSound) { 'sound' })) | Where-Object { $_ }) -join '+'
                 if (-not $how) { $how = 'log only' }
-                $lines += Pad-Line (Get-AnsiString "   notify: $nActive tracked ($how)" -Color DarkGray) $Width
+                $script:HeaderNotifyCache = @{ Key = $cacheKey; Active = $nActive; How = $how }
+            }
+            if ($script:HeaderNotifyCache.Active -gt 0) {
+                $lines += Pad-Line (Get-AnsiString "   notify: $($script:HeaderNotifyCache.Active) tracked ($($script:HeaderNotifyCache.How))" -Color DarkGray) $Width
             }
         } catch { Write-RdsIgnored $_ }
     }
@@ -126,22 +132,6 @@ function global:Resolve-MenuResult {
     $out.Indices = [int[]]$valid
     if ($valid.Count -gt 0) { $out.Index = $valid[0] }
     return $out
-}
-
-function global:Format-RdsOverallBar {
-    # Text bar of a whole multi-step report, put before a step's own percent line. $global:RdsOverallBar = @{ From; To }
-    # is the share of the report this step covers (set by the report, cleared in its finally); none set = ''.
-    param([int]$Pct)
-    $b = $global:RdsOverallBar
-    if (-not $b) { return '' }
-    $t = [int][math]::Min(100, [math]::Floor($b.From + ($b.To - $b.From) * $Pct / 100))
-    $n = [int][math]::Floor($t / 5)
-    '[{0}{1}] {2,3}% | ' -f ('#' * $n), ('-' * (20 - $n)), $t
-}
-
-function global:Set-RdsOverallStep {
-    param([int[]]$Range)   # @(from, to) in percent of the whole report
-    if ($global:RdsOverallBar) { $global:RdsOverallBar = @{ From = $Range[0]; To = $Range[1] } }
 }
 
 function global:Show-Menu {
@@ -448,12 +438,13 @@ function global:Invoke-InteractiveViewportSelection {
                 if ($ReturnIndex) { return -1 } else { return $null }
             }
             13 { # Enter
-                try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
                 if ($MultiSelect) {
+                    try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
                     $res = @($selectedIndices)
                     return ,$res
                 } else {
                     if ($wrappedItems.Count -gt 0) {
+                        try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
                         $sel = $wrappedItems[$currentIndex]
                         if ($ReturnIndex) { return $sel.OriginalIndex }
                         else { return $sel.Item }
@@ -476,6 +467,10 @@ function global:Invoke-InteractiveViewportSelection {
                             $selectedIndices.Add($oid) | Out-Null
                         }
                     }
+                } elseif (-not $MultiSelect -and $EnableFilter) {
+                    $searchString += ' '
+                    $currentIndex = 0
+                    $windowStart = 0
                 }
             }
             38 { # Up

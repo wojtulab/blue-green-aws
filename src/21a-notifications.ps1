@@ -123,13 +123,20 @@ function Receive-BGWatcherJob {
         try { $reason = [string]$job.JobStateInfo.Reason } catch { Write-RdsIgnored $_ }
         Write-Log "[TRACKER] Background status check failed: $reason" -NoConsole
     }
-    # PS-8: a check that returned nothing (failed job, no result) means the watcher is blind; said once, with the time
-    if ($state -eq 'Failed' -or @($results).Count -eq 0) {
+    # PS-8: a failed/empty job means the watcher is blind immediately; consecutive all-error ticks (e.g. expired SSO / network) trigger blind after 2 ticks
+    $allErrored = (@($results).Count -gt 0 -and @($results | Where-Object { $null -ne $_ -and -not $_.Error }).Count -eq 0)
+    $hardBlind = ($state -eq 'Failed' -or @($results).Count -eq 0)
+    if ($allErrored) {
+        $script:BGWatcherErrorStreak = 1 + [int]$script:BGWatcherErrorStreak
+    } elseif (-not $hardBlind) {
+        $script:BGWatcherErrorStreak = 0
+    }
+    if ($hardBlind -or ($allErrored -and [int]$script:BGWatcherErrorStreak -ge 2)) {
         if (-not $script:BGWatcherBlindSince) {
             $script:BGWatcherBlindSince = Get-Date
-            try { Send-BGNotification -Title 'Blue/Green watcher is blind' -Message "No deployment status since $($script:BGWatcherBlindSince.ToString('HH:mm')) - log in again" } catch { Write-RdsIgnored $_ }
+            try { Send-BGNotification -Title 'Blue/Green watcher is blind' -Message "No deployment status since $($script:BGWatcherBlindSince.ToString('HH:mm')) - log in again" -Status 'FAILED' -Async:$Async } catch { Write-RdsIgnored $_ }
         }
-    } elseif ($script:BGWatcherBlindSince) {
+    } elseif (-not $allErrored -and $script:BGWatcherBlindSince) {
         Write-Log "[TRACKER] Watcher sees the deployments again (blind since $($script:BGWatcherBlindSince.ToString('HH:mm')))." -NoConsole
         $script:BGWatcherBlindSince = $null
     }
@@ -169,6 +176,8 @@ function global:Reset-BGWatcherState {
     Stop-BGWatcherJobNoWait
     $script:BGWatcherIntervalSeconds = $null
     $script:BGTrackerLastSummary = $null
+    $script:BGWatcherBlindSince = $null
+    $script:BGWatcherErrorStreak = 0
     $script:BGNotifiedIds = @{}
 }
 

@@ -114,6 +114,10 @@ function Save-BGSwSwitchoverState {
         $src = Get-BGSwResourceDetails -Id $SourceId -Type $SourceType
         if (-not $src) { return $null }
         $tgt = if ($TargetId) { Get-BGSwResourceDetails -Id $TargetId -Type $TargetType } else { $null }
+        $dnsIps = @()
+        if ($src.Endpoint -and $src.Endpoint -like '*.*') {
+            try { $dnsIps = @([System.Net.Dns]::GetHostAddresses($src.Endpoint) | ForEach-Object { $_.IPAddressToString } | Sort-Object -Unique) } catch { $dnsIps = @() }
+        }
         $state = [ordered]@{
             savedAt    = (Get-Date).ToString('o')
             deployment = $BGDeploymentId
@@ -121,11 +125,11 @@ function Save-BGSwSwitchoverState {
             preSnapshot = $PreSnapshot
             # DBA-17: connections of the old endpoint before the switchover (CloudWatch, max over 5 min; $null = no data)
             connectionsBefore = (Get-BGSwMaxConnections -Id $SourceId -Type $SourceType -Minutes 5)
-            production = [ordered]@{ id = $SourceId; type = $SourceType; arn = $src.Arn; resourceId = $src.ResourceId; engine = $src.Engine; version = $src.EngineVersion; status = $src.Status }
+            production = [ordered]@{ id = $SourceId; type = $SourceType; arn = $src.Arn; resourceId = $src.ResourceId; engine = $src.Engine; version = $src.EngineVersion; status = $src.Status; endpoint = $src.Endpoint; dnsIps = $dnsIps }
             green      = $(if ($tgt) { [ordered]@{ id = $TargetId; type = $TargetType; arn = $tgt.Arn; resourceId = $tgt.ResourceId; engine = $tgt.Engine; version = $tgt.EngineVersion; status = $tgt.Status } } else { $null })
         }
         $path = Join-Path $global:LogDir ("switchover_{0}_{1:yyyyMMdd-HHmmss}.json" -f $BGDeploymentId, (Get-Date))
-        [System.IO.File]::WriteAllText($path, ($state | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+        Write-AtomicTextFile -Path $path -Text ($state | ConvertTo-Json -Depth 5)
         if ($null -eq $global:BGSwStateByDeployment) { $global:BGSwStateByDeployment = @{} }
         $global:BGSwStateByDeployment[$BGDeploymentId] = $path
         return $path
@@ -161,18 +165,40 @@ function Invoke-BGSwPostSwitchoverVerification {
     $lines = New-Object System.Collections.Generic.List[object]
     $add = { param($Level, $Text) $lines.Add([PSCustomObject]@{ Level = $Level; Text = $Text }) }
 
+    $before = $null
+    if ($BaselinePath -and (Test-Path -LiteralPath $BaselinePath)) {
+        try { $before = [System.IO.File]::ReadAllText($BaselinePath) | ConvertFrom-Json }
+        catch { & $add 'WARN' "Pre-switchover state file '$BaselinePath' could not be parsed: $($_.Exception.Message)" }
+    }
+
     try {
         $p = Get-BGSwResourceDetails -Id $ProductionId -Type $ProductionType
         if ($p) {
             $r.ProductionStatus = $p.Status
             $r.ProductionVersion = $p.EngineVersion
             $r.ProductionOk = ($p.Status -eq 'available')
-            if ($BaselinePath -and (Test-Path -LiteralPath $BaselinePath) -and $p.Arn) {
+            if ($before -and $before.production -and $before.production.resourceId -and $p.Arn) {
                 # R2: compare the immutable resource id with the state saved before the switchover (the ARN holds the name,
                 # and the name moves to the new production, so an ARN comparison always says 'same')
-                $before = [System.IO.File]::ReadAllText($BaselinePath) | ConvertFrom-Json
-                if ($before.production.resourceId -and $p.ResourceId -eq [string]$before.production.resourceId) { & $add 'WARN' "Production '$ProductionId' still is the resource it was before the switchover (state: $BaselinePath)" }
-                elseif ($before.production.resourceId -and $p.ResourceId) { & $add 'OK' "Production '$ProductionId' is a different resource than before the switchover (state: $BaselinePath)" }
+                if ($p.ResourceId -eq [string]$before.production.resourceId) {
+                    $r.ProductionOk = $false
+                    & $add 'FAIL' "Production '$ProductionId' still is the resource it was before the switchover (state: $BaselinePath)"
+                } elseif ($p.ResourceId) {
+                    & $add 'OK' "Production '$ProductionId' is a different resource than before the switchover (state: $BaselinePath)"
+                }
+            }
+            if ($before -and $before.production -and @($before.production.dnsIps).Count -gt 0 -and $p.Endpoint -and $p.Endpoint -like '*.*') {
+                try {
+                    $nowIps = @([System.Net.Dns]::GetHostAddresses($p.Endpoint) | ForEach-Object { $_.IPAddressToString } | Sort-Object -Unique)
+                    $oldIps = @($before.production.dnsIps | ForEach-Object { [string]$_ } | Sort-Object -Unique)
+                    if ($nowIps.Count -gt 0) {
+                        if (($nowIps -join ',') -ne ($oldIps -join ',')) {
+                            & $add 'OK' "DNS for '$($p.Endpoint)' now resolves to $($nowIps -join ', ') (was $($oldIps -join ', '))"
+                        } else {
+                            & $add 'INFO' "DNS for '$($p.Endpoint)' still resolves to $($nowIps -join ', ') (local DNS cache TTL may still be expiring)"
+                        }
+                    }
+                } catch { $null = $_ }
             }
             if ($r.ProductionOk) { & $add 'OK' "New production '$ProductionId' is available" }
             else { & $add 'WARN' "New production '$ProductionId' status is '$($p.Status)' (expected 'available') - check it" }
@@ -209,10 +235,10 @@ function Invoke-BGSwPostSwitchoverVerification {
         if ($r.OldBlueExists -ne $false) {
             $conn = Get-BGSwMaxConnections -Id $OldBlue.Id -Type $OldBlue.Type -Minutes 5
             $r.Connections = $conn
-            if ($BaselinePath -and (Test-Path -LiteralPath $BaselinePath)) {
-                $connBefore = ([System.IO.File]::ReadAllText($BaselinePath) | ConvertFrom-Json).connectionsBefore
+            if ($before -and $null -ne $before.connectionsBefore) {
+                $connBefore = $before.connectionsBefore
                 # DBA-17: INFO only - connections on the old endpoint fall to zero over time; zero right after the switchover is normal
-                if ($null -ne $connBefore) { & $add 'INFO' "Connections on the old endpoint: before the switchover $connBefore (max 5 min), now $(if ($null -eq $conn) { 'no data' } else { $conn }) - INFO only" }
+                & $add 'INFO' "Connections on the old endpoint: before the switchover $connBefore (max 5 min), now $(if ($null -eq $conn) { 'no data' } else { $conn }) - INFO only"
             }
             if ($null -eq $conn) { & $add 'INFO' "Old Blue connections (CloudWatch, max over 5 min): no data" }
             elseif ($conn -gt 0) { & $add 'INFO' "Old Blue connections (CloudWatch, max over 5 min): $conn - some clients may still use the OLD endpoint" }
@@ -591,6 +617,14 @@ function Invoke-Switchover-Interactive {
     # R2 restore point: asked here, with the other confirmation questions; taken right before the switchover (after any lag wait)
     $snapOnProd = ((Get-ProfileEnvironmentClass) -eq 'PROD')
     $wantPreSnap = Read-InstOpsYesNo -Prompt $(if ($snapOnProd) { "Create a snapshot of '$sourceId' before the switchover? [Y/n] (PROD: default yes)" } else { "Create a snapshot of '$sourceId' before the switchover? (y/N)" }) -Default $snapOnProd
+    if ($wantPreSnap) {
+        $quotaOk = if ($sourceType -eq 'cluster') { Confirm-SnapshotQuota -ClusterSlots 1 } else { Confirm-SnapshotQuota -InstanceSlots 1 }
+        if (-not $quotaOk) {
+            Write-Host "Operation cancelled (manual snapshot quota)." -ForegroundColor Yellow
+            Read-Host "Press Enter to menu..." | Out-Null
+            return
+        }
+    }
     Show-RdsPlannedCommand -Arguments @("rds", "switchover-blue-green-deployment", "--blue-green-deployment-identifier", $bgId, "--switchover-timeout", "$timeout") -Label 'Switchover command'
     if (-not (Confirm-CriticalAction -Action 'PROMOTE' -Resources @($sourceId))) {
         Write-Host "Operation cancelled." -ForegroundColor Yellow
@@ -670,7 +704,8 @@ function Invoke-Switchover-Interactive {
         return
     }
     $rows2 = @(Get-BGSwPreSwitchoverChecks -Deployment $fresh2.Deployment)
-    $newBlocking = @(Get-BGSwBlockingChecks -Rows $rows2 | Where-Object { $_.Id -ne 'lag' -and $firstBlockingIds -notcontains $_.Id })
+    $checkLagAfterSnap = ($wantPreSnap -and -not $global:DryRun)
+    $newBlocking = @(Get-BGSwBlockingChecks -Rows $rows2 | Where-Object { ($checkLagAfterSnap -or $_.Id -ne 'lag') -and $firstBlockingIds -notcontains $_.Id })
     if ($newBlocking.Count -gt 0) {
         Write-Host "  Checks changed since the first look - the switchover was NOT started:" -ForegroundColor Red
         foreach ($nb in $newBlocking) { Write-Host "    [$($nb.Status)] $($nb.Name): $($nb.Detail)" -ForegroundColor Red }
@@ -719,6 +754,11 @@ function Invoke-Switchover-Interactive {
     Clear-InstanceCache
     Clear-BGDeploymentsCache
     Write-Log "Switchover of $bgId ended with $($item.FinalStatus) $($item.StatusDetails)" -NoConsole
+    if ($item.FinalStatus -eq 'SWITCHOVER_COMPLETED') {
+        try { Send-BGNotification -Title 'Blue/Green Switchover Completed' -Message "Deployment '$bgName' ($sourceId) switched over successfully." -Status 'SWITCHOVER_COMPLETED' -Async } catch { Write-RdsIgnored $_ }
+    } elseif ($item.FinalStatus -in @('ROLLED_BACK', 'SWITCHOVER_FAILED', 'INVALID_CONFIGURATION', 'TIMED_OUT')) {
+        try { Send-BGNotification -Title "Switchover $($item.FinalStatus)" -Message "Deployment '$bgName' ($sourceId) ended with $($item.FinalStatus)." -Status 'SWITCHOVER_FAILED' -Async } catch { Write-RdsIgnored $_ }
+    }
 
     switch ($item.FinalStatus) {
         'SWITCHOVER_COMPLETED' {

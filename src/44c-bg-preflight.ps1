@@ -45,13 +45,25 @@ function global:Get-BGPreflightAuroraDocRows {
     if ([string]$Cluster.EngineMode -eq 'serverless') { $rows.Add((New-BGPreflightResult 'Aurora Serverless v1' 'FAIL' 'Serverless v1 clusters are not supported with blue/green')) }
     if ([string]$Cluster.MasterUserSecretArn) { $rows.Add((New-BGPreflightResult 'Aurora master password' 'FAIL' 'managed master password (Secrets Manager) is not supported with blue/green')) }
     if ([int]$Cluster.BacktrackWindow -gt 0) { $rows.Add((New-BGPreflightResult 'Aurora backtrack' 'WARN' 'backtrack enabled - a forced backtrack on the blue breaks the deployment; MySQL green clusters are created without backtrack')) }
-    $rows.Add((New-BGPreflightResult 'Aurora RDS Proxy' 'WARN' 'not checked here - blue/green does not support RDS Proxy on the blue cluster (AWS docs)'))
+    $cid = [string]$Cluster.DBClusterIdentifier
+    if ($cid) {
+        $px = Get-RdsProxyAttachments -ResourceId $cid
+        if (-not $px.Checked) {
+            $rows.Add((New-BGPreflightResult 'Aurora RDS Proxy' 'WARN' "could not verify ($($px.Error)) - blue/green does not support RDS Proxy on the blue cluster"))
+        } elseif (@($px.MatchedProxies).Count -gt 0) {
+            $rows.Add((New-BGPreflightResult 'Aurora RDS Proxy' 'FAIL' "RDS Proxy attached: $($px.MatchedProxies -join ', ') - blue/green does not support RDS Proxy on the blue cluster"))
+        } else {
+            $rows.Add((New-BGPreflightResult 'Aurora RDS Proxy' 'PASS' "no RDS Proxy targets '$cid' (checked $($px.TotalProxies) proxy(ies))"))
+        }
+    } else {
+        $rows.Add((New-BGPreflightResult 'Aurora RDS Proxy' 'WARN' 'cluster id unknown - RDS Proxy not verified'))
+    }
     return $rows.ToArray()
 }
 
 function global:Get-BGPreflightR1Results {
     # R1 (creation): the requirement table, the orderable class for the target version (DBO-8) and the Aurora docs rules.
-    param($Inst, $Cluster, [string]$Engine, [switch]$IsAurora, [string]$TargetEngineVersion)
+    param($Inst, $Cluster, [string]$Engine, [switch]$IsAurora, [string]$TargetEngineVersion, [string]$TargetInstanceClass)
     $rows = New-Object System.Collections.Generic.List[object]
     $group = if ($IsAurora) { [string]$Cluster.DBClusterParameterGroup } else { [string](@(@($Inst.DBParameterGroups) | Where-Object { $_ -and $_.DBParameterGroupName })[0].DBParameterGroupName) }
     $reqs = @(Get-BGPreflightRequirementTable -Engine $Engine)
@@ -66,11 +78,12 @@ function global:Get-BGPreflightR1Results {
             $rows.Add((Test-BGPreflightRequirement -Req $req -Group $group -Map $map))
         }
     }
-    if ($TargetEngineVersion -and $Inst.DBInstanceClass) {
+    $checkClass = if ($TargetInstanceClass) { $TargetInstanceClass } else { [string]$Inst.DBInstanceClass }
+    if ($TargetEngineVersion -and $checkClass) {
         try {
             $classes = @(Get-BGCreateOrderableClasses -Engine $Engine -EngineVersion $TargetEngineVersion)
-            if ($classes -contains [string]$Inst.DBInstanceClass) { $rows.Add((New-BGPreflightResult 'Instance class' 'PASS' "$($Inst.DBInstanceClass) is orderable for $Engine $TargetEngineVersion")) }
-            else { $rows.Add((New-BGPreflightResult 'Instance class' 'FAIL' "$($Inst.DBInstanceClass) is not orderable for $Engine $TargetEngineVersion - choose a class from the list in the wizard")) }
+            if ($classes -contains $checkClass) { $rows.Add((New-BGPreflightResult 'Instance class' 'PASS' "$checkClass is orderable for $Engine $TargetEngineVersion")) }
+            else { $rows.Add((New-BGPreflightResult 'Instance class' 'FAIL' "$checkClass is not orderable for $Engine $TargetEngineVersion - choose a class from the list in the wizard")) }
         } catch {
             $rows.Add((New-BGPreflightResult 'Instance class' 'WARN' "could not verify ($(Get-AwsErrorKind $_))"))
         }

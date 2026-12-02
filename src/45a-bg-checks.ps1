@@ -66,7 +66,14 @@ function Get-BGSwPreSwitchoverChecks {
         if ($srcD.MasterSecretArn) { & $add 'aurora-secret' 'Master password' 'FAIL' $true 'managed master password (Secrets Manager) is not supported with blue/green' }
         if ($srcD.BacktrackWindow -gt 0) { & $add 'aurora-backtrack' 'Backtrack' 'WARN' $false "backtrack window $($srcD.BacktrackWindow) s - a forced backtrack on the blue breaks the deployment" }
         if ($srcD.Engine -eq 'aurora-postgresql') { & $add 'aurora-pg-limits' 'Aurora PostgreSQL limits' 'WARN' $false 'DDL/DCL, large objects and sequences are not replicated to green - review (not checkable here)' }
-        & $add 'aurora-proxy' 'RDS Proxy' 'WARN' $false 'not checked here - blue/green does not support RDS Proxy on the blue cluster (AWS docs)'
+        $px = Get-RdsProxyAttachments -ResourceId $srcD.Id
+        if (-not $px.Checked) {
+            & $add 'aurora-proxy' 'RDS Proxy' 'WARN' $false "could not verify ($($px.Error)) - blue/green does not support RDS Proxy on the blue cluster"
+        } elseif (@($px.MatchedProxies).Count -gt 0) {
+            & $add 'aurora-proxy' 'RDS Proxy' 'FAIL' $true "RDS Proxy attached: $($px.MatchedProxies -join ', ') - blue/green does not support RDS Proxy on the blue cluster"
+        } else {
+            & $add 'aurora-proxy' 'RDS Proxy' 'PASS' $false "no RDS Proxy targets '$($srcD.Id)' (checked $($px.TotalProxies) proxy(ies))"
+        }
     }
 
     # 7. read replicas of the production (DBA-12): they stay on the old Blue and block its stop / delete
@@ -195,6 +202,23 @@ function Show-BGSwOldBluesPending {
             }
             $pending += "$($i.DBInstanceIdentifier) [$($i.DBInstanceStatus)], switched over $age"
         }
+        try {
+            $clData = Invoke-AwsJson -Arguments @('rds', 'describe-db-clusters', '--profile', $global:AWSProfile)
+            foreach ($cl in @($clData.DBClusters)) {
+                if (-not $cl) { continue }
+                $tags = @($cl.TagList | Where-Object { $_ })
+                if (@($tags | Where-Object { $_.Key -eq 'bg-old-blue' -and "$($_.Value)" -eq 'true' }).Count -eq 0) { continue }
+                $dateText = [string](@($tags | Where-Object { $_.Key -eq 'bg-switchover-date' } | ForEach-Object { $_.Value }) + '')[0]
+                $when = [datetime]::MinValue
+                $age = 'unknown age'
+                if ($dateText -and [datetime]::TryParseExact($dateText, "yyyy-MM-dd'T'HH:mm:ss'Z'", $inv, $utc, [ref]$when)) {
+                    $age = ('{0:N0} h ago' -f ($nowUtc - $when).TotalHours)
+                } elseif ($dateText -and [datetime]::TryParseExact($dateText, 'yyyy-MM-dd', $inv, $utc, [ref]$when)) {
+                    $age = ('about {0:N0} day(s) ago' -f ($nowUtc - $when).TotalDays)
+                }
+                $pending += "$($cl.DBClusterIdentifier) [Aurora cluster, $($cl.Status)], switched over $age"
+            }
+        } catch { Write-RdsIgnored $_ }
         if ($pending.Count -gt 0) {
             Write-Host "Old Blue(s) waiting for a decision (delete or keep):" -ForegroundColor Yellow
             foreach ($p in $pending) { Write-Host "  - $p" -ForegroundColor Yellow }
@@ -202,6 +226,28 @@ function Show-BGSwOldBluesPending {
         }
         return ($pending.Count -gt 0)
     } catch { Write-RdsIgnored $_; return $false }
+}
+
+function global:Get-BGSwLagTrendText {
+    # Reads the last numeric lag samples from logs\lag_<bgId>.jsonl and returns a short trend string (or '').
+    param([string]$BGDeploymentId, [int]$MaxPoints = 5)
+    if (-not $BGDeploymentId -or -not $global:LogDir) { return '' }
+    try {
+        $path = Join-Path $global:LogDir ("lag_{0}.jsonl" -f ($BGDeploymentId -replace '[^A-Za-z0-9._-]', '_'))
+        if (-not (Test-Path -LiteralPath $path)) { return '' }
+        $vals = New-Object System.Collections.Generic.List[double]
+        foreach ($line in @([System.IO.File]::ReadAllLines($path) | Select-Object -Last 20)) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            try {
+                $obj = ConvertFrom-Json -InputObject $line
+                if ($null -ne $obj.value -and [double]$obj.value -ge 0) { $vals.Add([math]::Round([double]$obj.value, 1)) }
+            } catch { $null = $_ }
+        }
+        if ($vals.Count -lt 2) { return '' }
+        $tail = @($vals | Select-Object -Last $MaxPoints)
+        $dir = if ($tail[-1] -lt $tail[0]) { 'falling' } elseif ($tail[-1] -gt $tail[0]) { 'rising' } else { 'steady' }
+        return ('trend: ' + (@($tail | ForEach-Object { "${_}s" }) -join ' -> ') + " ($dir)")
+    } catch { return '' }
 }
 
 function Add-BGSwLagSample {

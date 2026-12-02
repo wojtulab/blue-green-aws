@@ -144,15 +144,23 @@
     $stateOk = New-Object System.Collections.Generic.List[object]
     foreach ($c in $toRun) {
         $fr = Get-BGSwDeploymentFresh -Identifier $c.BGId -Attempts 2 -DelaySeconds 3
-        if (-not $fr.Ok -or $null -eq $fr.Deployment) { $c.SwitchoverError = 'deployment could not be re-read before the switchover - not started'; continue }
+        if (-not $fr.Ok -or $null -eq $fr.Deployment) {
+            $c.SwitchoverError = 'deployment could not be re-read before the switchover - not started'
+            $c.FinalStatus = 'NOT STARTED'; $c.Eligible = $false; $c.FailReason = $c.SwitchoverError
+            continue
+        }
         $rows2 = @(Get-BGSwPreSwitchoverChecks -Deployment $fr.Deployment)
         $newBlocking = @(Get-BGSwBlockingChecks -Rows $rows2 | Where-Object { $_.Id -ne 'lag' -and @($c.FirstBlockingIds) -notcontains $_.Id })
         if ($newBlocking.Count -gt 0) {
             $c.SwitchoverError = 'checks changed since the first look: ' + (@($newBlocking | ForEach-Object { "$($_.Name) $($_.Detail)" }) -join '; ') + ' - not started'
+            $c.FinalStatus = 'NOT STARTED'; $c.Eligible = $false; $c.FailReason = $c.SwitchoverError
             continue
         }
         if (Save-BGSwSwitchoverState -BGDeploymentId $c.BGId -SourceId $c.SourceId -SourceType $c.SourceType) { $stateOk.Add($c) }
-        else { $c.SwitchoverError = 'state before the switchover could not be saved - not started' }
+        else {
+            $c.SwitchoverError = 'state before the switchover could not be saved - not started'
+            $c.FinalStatus = 'NOT STARTED'; $c.Eligible = $false; $c.FailReason = $c.SwitchoverError
+        }
     }
     $toRun = @($stateOk.ToArray())   # not @($list): array conversion of a List fails on this PowerShell
 
@@ -161,6 +169,7 @@
     $sequential = (((Get-ProfileEnvironmentClass) -eq 'PROD') -and (@($toRun).Count -gt 1))
     $groups = if ($sequential) { @($toRun | ForEach-Object { , @($_) }) } else { , @($toRun) }
     $stopBatch = $false
+    $anyOldBlueStopped = $false
     foreach ($group in $groups) {
         if ($stopBatch) {
             foreach ($c in @($group)) { $c.FinalStatus = "NOT STARTED"; $c.SwitchoverError = "an earlier switchover of this batch did not complete (sequential on PROD)" }
@@ -194,6 +203,7 @@
 
         # --- Old Blue: identify safely, verify + tag, stop ---
         $toStop = @($started | Where-Object { $_.FinalStatus -eq "SWITCHOVER_COMPLETED" })
+        if ($toStop.Count -gt 0) { $anyOldBlueStopped = $true }
         foreach ($c in $toStop) {
             Write-Host ""
             Write-Host "  $($c.BGName): switchover completed - identifying the old Blue..." -ForegroundColor Cyan
@@ -235,9 +245,15 @@
             if ($resp -ine 'R') { break }
         }
         Clear-InstanceCache
-        if ($sequential -and @($group | Where-Object { $_.FinalStatus -ne "SWITCHOVER_COMPLETED" }).Count -gt 0) {
-            $stopBatch = $true
-            Write-Host "  Batch stopped: '$($group[0].BGName)' did not complete - the remaining deployments are NOT started." -ForegroundColor Red
+        if ($sequential) {
+            $failedInGroup = @($group | Where-Object {
+                $_.FinalStatus -ne "SWITCHOVER_COMPLETED" -or -not ($_.Verify -and $_.Verify.ProductionOk -and $_.Verify.VersionOk -ne $false)
+            })
+            if ($failedInGroup.Count -gt 0) {
+                $stopBatch = $true
+                $whyStop = if ($failedInGroup[0].FinalStatus -ne "SWITCHOVER_COMPLETED") { "did not complete ($($failedInGroup[0].FinalStatus))" } else { "failed post-switchover verification" }
+                Write-Host "  Batch stopped: '$($failedInGroup[0].BGName)' $whyStop - the remaining deployments are NOT started." -ForegroundColor Red
+            }
         }
     }
 
@@ -252,6 +268,12 @@
         return
     }
     Clear-InstanceCache
+    $batchOk = @($toRun | Where-Object { $_.FinalStatus -eq 'SWITCHOVER_COMPLETED' }).Count
+    $batchFail = @($toRun | Where-Object { $_.FinalStatus -ne 'SWITCHOVER_COMPLETED' }).Count
+    if ($toRun.Count -gt 0) {
+        $bStatus = if ($batchFail -eq 0) { 'SWITCHOVER_COMPLETED' } else { 'SWITCHOVER_FAILED' }
+        try { Send-BGNotification -Title 'Batch Switchover Finished' -Message "$batchOk completed, $batchFail failed/not started." -Status $bStatus -Async } catch { Write-RdsIgnored $_ }
+    }
 
     # --- Summary ---
     Show-Header
@@ -263,6 +285,11 @@
         Write-Host "  $($c.BGName)" -ForegroundColor White
         if ($c.FinalStatus -eq "FAILED_TO_START") {
             Write-Host "    Switchover: FAILED TO START - $($c.SwitchoverError)" -ForegroundColor Red
+            Write-Host ""
+            continue
+        }
+        if ($c.FinalStatus -eq "NOT STARTED") {
+            Write-Host "    Switchover: NOT STARTED - $($c.SwitchoverError)" -ForegroundColor Yellow
             Write-Host ""
             continue
         }
@@ -284,7 +311,7 @@
         Write-Host "  Skipped (failed pre-check):" -ForegroundColor Yellow
         foreach ($c in $skipped) { Write-Host "    - $($c.BGName): $($c.FailReason)" -ForegroundColor DarkYellow }
     }
-    if (@($toStop).Count -gt 0) { Write-BGSwAutoStartReminder }
+    if ($anyOldBlueStopped) { Write-BGSwAutoStartReminder }
 
     # Plain-text, copy-paste-ready lines for client communication (no colours/prefixes)
     Write-Host ""
@@ -292,6 +319,7 @@
     foreach ($c in $toRun) {
         $line = switch ($c.FinalStatus) {
             "FAILED_TO_START"      { "$($c.BGName) switchover failed to start" }
+            "NOT STARTED"          { "$($c.BGName) not started ($($c.SwitchoverError))" }
             "SWITCHOVER_COMPLETED" { if ($c.OldBlueId) { "$($c.BGName) switchover complete, $($c.OldBlueId) $($c.StopResult)" } else { "$($c.BGName) switchover complete, old Blue $($c.StopResult)" } }
             "ROLLED_BACK"          { "$($c.BGName) switchover timed out and was rolled back by AWS$(if ($c.Attempts -gt 1) { " ($($c.Attempts) attempts)" }) (production unchanged)" }
             "TIMED_OUT"            { "$($c.BGName) switchover still in progress (stopped waiting after the time budget)" }

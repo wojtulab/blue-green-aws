@@ -216,6 +216,7 @@ function Wait-RdsSnapMonitorKey {
             $null = $_
         }
         if ((Get-Date) -ge $deadline) { break }
+        try { Invoke-BGWatcherTick | Out-Null } catch { Write-RdsIgnored $_ }
         Start-Sleep -Milliseconds 100
     } while ((Get-Date) -lt $deadline)
     return 'timeout'

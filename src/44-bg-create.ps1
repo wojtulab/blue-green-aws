@@ -573,8 +573,10 @@ function global:Get-BGCreateOrderableClasses {
     if (-not $script:BGCreateOrderableCache) { $script:BGCreateOrderableCache = @{} }
     $key = "$(Get-SessionCacheKey)|$Engine|$EngineVersion"
     if (-not $Force -and $script:BGCreateOrderableCache.ContainsKey($key)) { return $script:BGCreateOrderableCache[$key] }
-    # DBO-15: the list is also kept on disk for 24 h (instance class names only - no customer data)
-    $diskFile = Join-Path (Join-Path $global:LogDir 'cache') ("orderable_{0}_{1}.json" -f (("$Engine" -replace '[^A-Za-z0-9.-]', '_')), (("$EngineVersion" -replace '[^A-Za-z0-9.-]', '_')))
+    # DBO-15: the list is also kept on disk for 24 h (instance class names only - no customer data), scoped by region
+    $cacheRegion = Get-EffectiveRegion
+    if (-not $cacheRegion) { $cacheRegion = 'default' }
+    $diskFile = Join-Path (Join-Path $global:LogDir 'cache') ("orderable_{0}_{1}_{2}.json" -f ($cacheRegion -replace '[^A-Za-z0-9.-]', '_'), (("$Engine" -replace '[^A-Za-z0-9.-]', '_')), (("$EngineVersion" -replace '[^A-Za-z0-9.-]', '_')))
     if (-not $Force -and (Test-Path -LiteralPath $diskFile) -and ((Get-Date) - (Get-Item -LiteralPath $diskFile).LastWriteTime).TotalHours -lt 24) {
         try {
             $disk = @([System.IO.File]::ReadAllText($diskFile) | ConvertFrom-Json)

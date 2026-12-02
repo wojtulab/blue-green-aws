@@ -55,7 +55,13 @@ $script:ScanWorker = {
     foreach ($addr in $Candidates) {
         $c = $null; $stop = $false
         try {
-            $c = New-Object System.Data.SqlClient.SqlConnection -ArgumentList "Data Source=$addr;Initial Catalog=master;Connect Timeout=$Timeout;TrustServerCertificate=True;Application Name=Check-SqlVersions", $SqlAuth
+            $csb = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+            $csb['Data Source'] = $addr
+            $csb['Initial Catalog'] = 'master'
+            $csb['Connect Timeout'] = [int]$Timeout
+            $csb['TrustServerCertificate'] = $true
+            $csb['Application Name'] = 'Check-SqlVersions'
+            $c = New-Object System.Data.SqlClient.SqlConnection -ArgumentList $csb.ConnectionString, $SqlAuth
             $c.Open()
             $cmd = $c.CreateCommand()
             $cmd.CommandTimeout = $Timeout
@@ -81,7 +87,7 @@ $script:ScanWorker = {
 }
 
 # --- registry of the local machine: one line per instance  name|id|version|edition|service state ; self-contained, also sent as text through SSM ---
-# ponytail: 64-bit registry view only (32-bit SQL Server on 64-bit Windows sits under Wow6432Node), add that path if it ever shows up
+# Note: 64-bit registry view only (32-bit SQL Server on 64-bit Windows sits under Wow6432Node), add that path if it ever shows up
 $script:RegistryProbe = {
     $k = 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server'
     if (-not (Test-Path -LiteralPath "$k\Instance Names\SQL")) { return }
@@ -298,5 +304,14 @@ if ($Local) {
     return
 }
 $csvOpt = if ($PSVersionTable.PSVersion.Major -lt 6) { @{ NoTypeInformation = $true } } else { @{} }   # 5.1 writes a #TYPE line without it, 7 warns about it
-$report | Export-Csv -LiteralPath $ReportFile -Encoding UTF8 -UseCulture @csvOpt
+$safeReport = @($report | ForEach-Object {
+    $row = [ordered]@{}
+    foreach ($p in $_.PSObject.Properties) {
+        $v = $p.Value
+        if ($v -is [string] -and $v -match '^[=+\-@\t\r\n]' -and $v -notmatch '^[+-]?\d+([.,]\d+)?([eE][+-]?\d+)?$') { $v = "'" + $v }
+        $row[$p.Name] = $v
+    }
+    [PSCustomObject]$row
+})
+$safeReport | Export-Csv -LiteralPath $ReportFile -Encoding UTF8 -UseCulture @csvOpt
 Write-Host ("Report saved to {0} (scan from {1})." -f $ReportFile, $scan.ScannedAt) -ForegroundColor Cyan

@@ -74,7 +74,7 @@ Basic EC2 instance operations: select, start, stop, create/remove snapshots, and
 
 | Requirement | Version |
 |-------------|---------|
-| **PowerShell** | 5.1+ (7+ recommended for parallel execution) |
+| **PowerShell** | 7 (still starts on 5.1, slower: no parallel execution) |
 | **AWS CLI** | v2, configured with IAM Identity Center |
 | **OS** | Windows (primary), Linux/macOS (partial) |
 
@@ -82,12 +82,12 @@ Basic EC2 instance operations: select, start, stop, create/remove snapshots, and
 
 ## Installation (Windows)
 
-1. **PowerShell 7** (recommended): `winget install --id Microsoft.PowerShell --source winget`, or the `.msi` from the [PowerShell releases page](https://github.com/PowerShell/PowerShell/releases/latest).
+1. **PowerShell 7**: `winget install --id Microsoft.PowerShell --source winget`, or the `.msi` from the [PowerShell releases page](https://github.com/PowerShell/PowerShell/releases/latest).
 2. **AWS CLI v2** from the [AWS CLI page](https://aws.amazon.com/cli/); check with `aws --version`. You can skip steps 1 and 2: without AWS CLI v2 the tool offers a list of required programs at the start.
 3. **Download the tool**: [**one zip with the whole tool**](https://github.com/wojtulab/blue-green-aws/archive/refs/heads/main.zip) (the same as **Code → Download ZIP**), and unpack the contents of its `blue-green-aws-main` folder to a folder, e.g. `C:\Tools\rds-manager\`. Keep the `src\` folder next to `rds_bg_manager.ps1` — the main file loads the parts from there and checks them against `src.manifest.json`.
 4. **Run**: double-click **`START_HERE.bat`**. It unblocks the downloaded files (including `src\*.ps1`), bypasses the execution policy for this run and starts PowerShell 7, or Windows PowerShell 5.1 when 7 is not installed.
 
-**Required programs** (also in Settings) shows what is installed and what is missing: AWS CLI v2, PowerShell 7 and, only for automatic SSO login, Chrome or Edge, KeePass 2 and the KeePassHttp plugin. After your `y` it installs a missing program with the shown `winget` command (there is no winget package for the plugin in this list), or it opens the official download page. Licence questions and the Windows administrator prompt stay with you. It does not update installed programs.
+**Required programs** (also in Settings) shows what is installed and what is missing: AWS CLI v2 and PowerShell 7 (the tool still starts on 5.1). A separate list holds recommended programs, which are not necessary: Chrome or Edge, KeePass 2 and the KeePassHttp plugin, all for automatic SSO login. After your `y` it installs a missing program with the shown `winget` command (there is no winget package for the plugin in this list), or it opens the official download page. Licence questions and the Windows administrator prompt stay with you. It does not update installed programs.
 
 Manual start: `pwsh -ExecutionPolicy Bypass -File .\rds_bg_manager.ps1` (unblock first: `Get-ChildItem -Recurse *.ps1 | Unblock-File`).
 

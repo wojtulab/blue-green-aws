@@ -525,7 +525,7 @@ function Invoke-InventorySsoPreCheck {
         }
         foreach ($g in @($groups.Values)) {
             $label = if ($g.Key -like 'profile:*') { "profile '$($g.LoginProfile)'" } else { "SSO session '$($g.Key)' (via profile '$($g.LoginProfile)')" }
-            $resp = if ($Global:Config.SsoAutomation) { 'y' } else { "$(Read-Host "  Run 'aws sso login' for $label? (Y/n)")".Trim() }
+            $resp = if ($Global:Config.SsoAutomation) { 'y' } else { "$(Read-Host "  Run 'aws sso login' for ${label}? (Y/n)")".Trim() }
             if ($resp -eq 'n' -or $resp -eq 'N') { continue }
             if (Invoke-SSOLogin -ProfileName $g.LoginProfile) {
                 $again = Get-InventoryProfileAuthStates -Profiles $g.Profiles -Regions $Regions -ProgressText "Re-checking credentials of $(@($g.Profiles).Count) profile(s)..."
@@ -602,47 +602,53 @@ function Show-ClientInventory {
     $defaultRegions = @{}
     foreach ($p in $profiles) { $defaultRegions[$p] = Resolve-InventoryProfileRegion -ProfileName $p }
 
-    # ---- credentials: expired SSO tokens used to produce silently empty results
-    $checked = Invoke-InventorySsoPreCheck -Profiles $profiles -Regions $defaultRegions
-    if ($null -eq $checked -or @($checked).Count -eq 0) { return }
-    $skippedProfiles = @($profiles | Where-Object { @($checked) -notcontains $_ })
-    $profiles = @($checked)
+    $global:RdsOverallBar = @{ From = 0; To = 25 }
+    try {
+        # ---- credentials: expired SSO tokens used to produce silently empty results
+        $checked = Invoke-InventorySsoPreCheck -Profiles $profiles -Regions $defaultRegions
+        if ($null -eq $checked -or @($checked).Count -eq 0) { return }
+        $skippedProfiles = @($profiles | Where-Object { @($checked) -notcontains $_ })
+        $profiles = @($checked)
 
-    # Regions: $null = profile default (resolved per profile in New-InventoryScanUnits)
-    $regions = @($null)
-    if ($opt.Regions) {
-        $in = "$(Read-Host "Regions, comma-separated (e.g. eu-west-1,us-east-1), 'all' = every enabled region, Enter = profile default")".Trim()
-        if ($in -eq 'all') {
-            $list = @()
-            try {
-                $ra = @('ec2', 'describe-regions', '--query', 'Regions[*].RegionName', '--output', 'text', '--profile', $profiles[0])
-                if ($defaultRegions[$profiles[0]]) { $ra += @('--region', $defaultRegions[$profiles[0]]) }
-                $list = @(((Invoke-AWS-WithRetry -Arguments $ra) -join ' ') -split '\s+' | Where-Object { $_ })
-            } catch {
-                Write-Log "Could not list regions ($((Get-AwsErrorKind $_)))." -ForegroundColor Yellow
+        # Regions: $null = profile default (resolved per profile in New-InventoryScanUnits)
+        $regions = @($null)
+        if ($opt.Regions) {
+            $in = "$(Read-Host "Regions, comma-separated (e.g. eu-west-1,us-east-1), 'all' = every enabled region, Enter = profile default")".Trim()
+            if ($in -eq 'all') {
+                $list = @()
+                try {
+                    $ra = @('ec2', 'describe-regions', '--query', 'Regions[*].RegionName', '--output', 'text', '--profile', $profiles[0])
+                    if ($defaultRegions[$profiles[0]]) { $ra += @('--region', $defaultRegions[$profiles[0]]) }
+                    $list = @(((Invoke-AWS-WithRetry -Arguments $ra) -join ' ') -split '\s+' | Where-Object { $_ })
+                } catch {
+                    Write-Log "Could not list regions ($((Get-AwsErrorKind $_)))." -ForegroundColor Yellow
+                }
+                if ($list.Count -gt 0) { $regions = @($list | Sort-Object) } else { Write-Host "  Could not list regions - using profile default." -ForegroundColor Yellow }
+            } elseif ($in) {
+                $regions = @($in -split '[,\s]+' | Where-Object { $_ -match '^[a-z]{2}(-[a-z]+)+-\d+$' } | Select-Object -Unique)
+                if ($regions.Count -eq 0) { Write-Host "  No valid region names - using profile default." -ForegroundColor Yellow; $regions = @($null) }
             }
-            if ($list.Count -gt 0) { $regions = @($list | Sort-Object) } else { Write-Host "  Could not list regions - using profile default." -ForegroundColor Yellow }
-        } elseif ($in) {
-            $regions = @($in -split '[,\s]+' | Where-Object { $_ -match '^[a-z]{2}(-[a-z]+)+-\d+$' } | Select-Object -Unique)
-            if ($regions.Count -eq 0) { Write-Host "  No valid region names - using profile default." -ForegroundColor Yellow; $regions = @($null) }
         }
-    }
 
-    $units = @(New-InventoryScanUnits -Profiles $profiles -Regions $regions -DefaultRegions $defaultRegions)
+        $units = @(New-InventoryScanUnits -Profiles $profiles -Regions $regions -DefaultRegions $defaultRegions)
 
-    $active = @($script:InventoryModules | Where-Object { $opt[$_.Key] } | ForEach-Object { $_.Label })
-    Clear-Host
-    Write-Host ""
-    Write-Host "  Client Resource Inventory: $sessionName" -ForegroundColor Cyan
-    Write-Host "  Scanning $($profiles.Count) profile(s) x $($regions.Count) region(s) — RDS, Aurora, Blue/Green, EC2" -ForegroundColor Gray
-    if ($active) { Write-Host "  + $($active -join ', ')" -ForegroundColor Gray }
-    if ($skippedProfiles.Count -gt 0) { Write-Host "  Skipped (no valid session): $($skippedProfiles -join ', ')" -ForegroundColor DarkYellow }
-    Write-Host ""
+        $active = @($script:InventoryModules | Where-Object { $opt[$_.Key] } | ForEach-Object { $_.Label })
+        Clear-Host
+        Write-Host ""
+        Write-Host "  Client Resource Inventory: $sessionName" -ForegroundColor Cyan
+        Write-Host "  Scanning $($profiles.Count) profile(s) x $($regions.Count) region(s) — RDS, Aurora, Blue/Green, EC2" -ForegroundColor Gray
+        if ($active) { Write-Host "  + $($active -join ', ')" -ForegroundColor Gray }
+        if ($skippedProfiles.Count -gt 0) { Write-Host "  Skipped (no valid session): $($skippedProfiles -join ', ')" -ForegroundColor DarkYellow }
+        Write-Host ""
 
-    # PS-16: the units are scanned in a runspace pool (PowerShell 5.1 too; -Parallel exists only in PowerShell 7)
-    $results = @()
-    if (@($units).Count -gt 0) {
-        $results = @(Invoke-InventoryScanPool -Units @($units) -Opt $opt -ThrottleLimit 5 -ProgressText ("Scanning {0} unit(s), up to 5 at a time..." -f @($units).Count))
+        Set-RdsOverallStep @(25, 100)
+        # PS-16: the units are scanned in a runspace pool (PowerShell 5.1 too; -Parallel exists only in PowerShell 7)
+        $results = @()
+        if (@($units).Count -gt 0) {
+            $results = @(Invoke-InventoryScanPool -Units @($units) -Opt $opt -ThrottleLimit 5 -ProgressText ("Scanning {0} unit(s), up to 5 at a time..." -f @($units).Count))
+        }
+    } finally {
+        $global:RdsOverallBar = $null
     }
 
     # Normalize: one fixed column set (core 7 + columns of selected modules), '-' for blanks
@@ -716,8 +722,10 @@ function Show-ClientInventory {
     $errList = @($results | ForEach-Object { $_.Errors } | Sort-Object -Unique)
     if ($errList.Count -eq 0) {
         Write-Host "  Scan problems: none" -ForegroundColor Green
+        try { Send-BGNotification -Title 'Inventory Scan Completed' -Message "Client '$sessionName': $($rows.Count) resource(s) scanned with 0 errors." -Status 'AVAILABLE' -Async } catch { Write-RdsIgnored $_ }
     } else {
         Write-Host "  Scan problems: $($errList.Count) call(s) returned nothing (rows missing from this report) - see the 'Errors' module" -ForegroundColor Red
+        try { Send-BGNotification -Title 'Inventory Scan Completed (with errors)' -Message "Client '$sessionName': $($rows.Count) resource(s), $($errList.Count) failed call(s)." -Status 'FAILED' -Async } catch { Write-RdsIgnored $_ }
     }
     if ($opt.Errors) {
         if ($errList.Count -gt 0) {
@@ -733,12 +741,16 @@ function Show-ClientInventory {
     }
 
     if ($rows.Count -eq 0) { Read-Host "Press Enter to menu..."; return }
-    # W-10: the failed calls go to a sidecar file next to the report (pseudo-rows would corrupt the CSV)
+    # W-10: the failed calls go to a sidecar file next to the exported report (pseudo-rows would corrupt the CSV)
     $exportStamp = Get-TimeStamp
-    Export-Report -Data $sorted -DefaultFileName "inventory_${sessionName}_$exportStamp"
-    if ($errList.Count -gt 0) {
+    $safeSession = Get-ExportSafeFileName -Name $sessionName
+    $global:LastExportReportPath = $null
+    Export-Report -Data $sorted -DefaultFileName "inventory_${safeSession}_$exportStamp"
+    if ($errList.Count -gt 0 -and $global:LastExportReportPath) {
         try {
-            $sidecar = Join-Path (Get-ExportReportsDirectory) "inventory_${sessionName}_${exportStamp}_scan_errors.txt"
+            $sidecarDir = Split-Path -Parent $global:LastExportReportPath
+            $sidecarBase = [System.IO.Path]::GetFileNameWithoutExtension($global:LastExportReportPath)
+            $sidecar = Join-Path $sidecarDir "${sidecarBase}_scan_errors.txt"
             $text = (@("Inventory scan: $($errList.Count) call(s) returned nothing - the report is missing these rows.", '') + @($errList)) -join "`r`n"
             [System.IO.File]::WriteAllText($sidecar, $text + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
             Write-Host "  Scan problems written to: $sidecar" -ForegroundColor DarkYellow

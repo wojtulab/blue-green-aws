@@ -613,6 +613,7 @@ function Get-BGSwResourceDetails {
                 ReadReplicas       = @()
                 ClusterId          = [string]$c.DBClusterIdentifier
                 Members            = @(@($c.DBClusterMembers) | Where-Object { $_ -and $_.DBInstanceIdentifier } | ForEach-Object { [string]$_.DBInstanceIdentifier })
+                Endpoint           = [string]$c.Endpoint
                 IsReadReplica      = $false
             }
         }
@@ -635,11 +636,33 @@ function Get-BGSwResourceDetails {
             MasterSecretArn    = ''
             ClusterId          = [string]$d.DBClusterIdentifier
             Members            = @()
+            Endpoint           = $(if ($d.Endpoint) { [string]$d.Endpoint.Address } else { '' })
             IsReadReplica      = (-not [string]::IsNullOrEmpty([string]$d.ReadReplicaSourceDBInstanceIdentifier))
         }
     } catch {
         if ((Get-AwsErrorKind $_) -eq 'NotFound') { return $null }
         throw
+    }
+}
+
+function global:Get-RdsProxyAttachments {
+    # Checks RDS Proxies in the active region to see if any targets $ResourceId (DB instance or Aurora cluster).
+    param([Parameter(Mandatory = $true)][string]$ResourceId)
+    try {
+        $pData = Invoke-AwsJson -Arguments @('rds', 'describe-db-proxies', '--profile', $global:AWSProfile)
+        $proxies = @($pData.DBProxies | Where-Object { $_ -and $_.DBProxyName })
+        if ($proxies.Count -eq 0) {
+            return [PSCustomObject]@{ Checked = $true; TotalProxies = 0; MatchedProxies = @(); Error = $null }
+        }
+        $matched = New-Object System.Collections.Generic.List[string]
+        foreach ($px in $proxies) {
+            $tData = Invoke-AwsJson -Arguments @('rds', 'describe-db-proxy-targets', '--db-proxy-name', [string]$px.DBProxyName, '--profile', $global:AWSProfile)
+            $hit = @($tData.Targets | Where-Object { $_ -and [string]$_.RdsResourceId -eq $ResourceId })
+            if ($hit.Count -gt 0) { $matched.Add([string]$px.DBProxyName) }
+        }
+        return [PSCustomObject]@{ Checked = $true; TotalProxies = $proxies.Count; MatchedProxies = $matched.ToArray(); Error = $null }
+    } catch {
+        return [PSCustomObject]@{ Checked = $false; TotalProxies = 0; MatchedProxies = @(); Error = (Get-AwsErrorKind $_) }
     }
 }
 
@@ -673,7 +696,10 @@ function Get-BGSwProtectionWindow {
     #>
     param([string]$Arn, [string]$TagValue = '')
     $hours = 24
-    if ($Global:Config -and $Global:Config.ProtectionWindowHours) { $hours = [int]$Global:Config.ProtectionWindowHours }
+    if ($Global:Config -and $null -ne $Global:Config['ProtectionWindowHours']) {
+        $parsedH = 0
+        if ([int]::TryParse([string]$Global:Config['ProtectionWindowHours'], [ref]$parsedH) -and $parsedH -ge 0) { $hours = $parsedH }
+    }
     $tag = $TagValue.Trim()
     if (-not $tag -and $Arn -like 'arn:*') {
         try {
