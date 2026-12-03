@@ -64,7 +64,7 @@ function Import-UserSettings {
     if (Test-Path $Path) {
         try {
             $s = Get-Content -Path $Path -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($k in 'SsoAutomation', 'SsoBrowser', 'SsoPasskey', 'WindowMode', 'MaxPatchPerDay') {
+            foreach ($k in 'SsoAutomation', 'SsoBrowser', 'SsoPasskey', 'SsoAfterLogin', 'WindowMode', 'MaxPatchPerDay') {
                 if ($null -ne $s.$k) { $Global:Config[$k] = $s.$k }
             }
             # Array key: @() also normalizes a single value, which ConvertTo-Json in 5.1 can write as a bare string
@@ -94,6 +94,7 @@ function Import-UserSettings {
     # Anything unexpected (hand-edited file) falls back to the safe default
     $Global:Config.SsoAutomation = ($Global:Config.SsoAutomation -eq $true)
     if ($Global:Config.SsoBrowser -notin 'Chrome', 'Edge') { $Global:Config.SsoBrowser = 'Chrome' }
+    if ($Global:Config.SsoAfterLogin -notin 'Close', 'Minimize', 'Keep') { $Global:Config.SsoAfterLogin = 'Close' }
     if ($Global:Config.WindowMode -notin 'Maximized', 'Normal') { $Global:Config.WindowMode = 'Maximized' }
     if ($Global:Config.PatchingClient -isnot [string]) { $Global:Config.PatchingClient = '' }
     if ($Global:Config.MinorSheetClient -isnot [string]) { $Global:Config.MinorSheetClient = '' }
@@ -113,6 +114,7 @@ function Save-UserSettings {
         $jsonOut = [ordered]@{
             SsoAutomation   = [bool]$Global:Config.SsoAutomation
             SsoBrowser      = "$($Global:Config.SsoBrowser)"; SsoPasskey = "$($Global:Config.SsoPasskey)"   # SsoPasskey is checked when used (Get-SsoPasskeyChoice)
+            SsoAfterLogin   = "$($Global:Config.SsoAfterLogin)"
             WindowMode      = "$($Global:Config.WindowMode)"
             SsoKeePassHints = [string[]]@($Global:Config.SsoKeePassHints)
             PatchingClient  = "$($Global:Config.PatchingClient)"

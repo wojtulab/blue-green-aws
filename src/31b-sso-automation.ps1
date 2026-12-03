@@ -795,8 +795,29 @@
         }
     } finally {
         Write-Log "SSO automation ended after $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $startTime) s: $(if ($endReason) { $endReason } else { 'error or Ctrl+C' })" -NoConsole
-        # Login done: the browser is not needed any more
-        if ($loginSucceeded -and -not $KeepOpen) { try { [void](Send-CDPCommand -WebSocket $ws -Method "Browser.close" -TimeoutMs 1500) } catch { Write-RdsIgnored $_ } }
+        $afterLogin = if ($Global:Config -and $Global:Config.SsoAfterLogin -in 'Close', 'Minimize', 'Keep') { [string]$Global:Config.SsoAfterLogin } else { 'Close' }
+        $keepAfterSuccess = ($loginSucceeded -and ($KeepOpen -or $afterLogin -in 'Minimize', 'Keep'))
+        # Login done: close, minimize, or keep the browser window according to Settings (SsoAfterLogin)
+        if ($loginSucceeded -and -not $keepAfterSuccess) {
+            try { [void](Send-CDPCommand -WebSocket $ws -Method "Browser.close" -TimeoutMs 1500) } catch { Write-RdsIgnored $_ }
+        } elseif ($loginSucceeded -and -not $KeepOpen -and $afterLogin -eq 'Minimize') {
+            $minimized = $false
+            try {
+                $winResp = Send-CDPCommand -WebSocket $ws -Method "Browser.getWindowForTarget" -TimeoutMs 1500
+                if ($winResp -and $winResp.result -and $null -ne $winResp.result.windowId) {
+                    [void](Send-CDPCommand -WebSocket $ws -Method "Browser.setWindowBounds" -Params @{ windowId = [int]$winResp.result.windowId; bounds = @{ windowState = 'minimized' } } -TimeoutMs 1500)
+                    $minimized = $true
+                }
+            } catch { Write-RdsIgnored $_ }
+            if (-not $minimized -and $global:IsWindowsOS -and $proc -and -not $proc.HasExited) {
+                try {
+                    $proc.Refresh()
+                    if ($proc.MainWindowHandle -ne [IntPtr]::Zero -and ('RdsBg.Win32Window' -as [type])) {
+                        [void][RdsBg.Win32Window]::PostMessage($proc.MainWindowHandle, 0x0112, [IntPtr]0xF020, [IntPtr]::Zero)
+                    }
+                } catch { Write-RdsIgnored $_ }
+            }
+        }
         try {
             if ($ws -and $ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
                 $ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, "Done", [System.Threading.CancellationToken]::None).Wait(1000)
@@ -804,9 +825,9 @@
         } catch { Write-RdsIgnored $_ }
         try { if ($ws) { $ws.Dispose() } } catch { Write-RdsIgnored $_ }
         $browserGone = (-not $proc) -or $proc.HasExited
-        # SEC2-4: after ANY outcome the browser this run started is closed, so its debugging port does not stay open.
+        # SEC2-4: unless configured to stay open (KeepOpen or SsoAfterLogin = Keep/Minimize on success), close the browser started by this run.
         # Only processes that carry this run's temporary profile are touched.
-        $keepWindow = ($KeepOpen -and -not $browserGone)
+        $keepWindow = (($KeepOpen -or $keepAfterSuccess) -and -not $browserGone)
         if (-not $keepWindow) {
             try { if (-not $browserGone) { $proc.CloseMainWindow() | Out-Null } } catch { Write-RdsIgnored $_ }
             Start-Sleep -Seconds 1
@@ -823,7 +844,8 @@
                 if (Test-Path $tempDir) { Start-Sleep -Milliseconds 300 }
             }
         } else {
-            if ($loginSucceeded) { Write-Host "  [CDP] Logged in - the browser window stays open for you (close it when done)." -ForegroundColor Green }
+            if ($loginSucceeded -and -not $KeepOpen -and $afterLogin -eq 'Minimize') { Write-Host "  [CDP] Logged in - browser minimized (stays open for you)." -ForegroundColor Green }
+            elseif ($loginSucceeded) { Write-Host "  [CDP] Logged in - the browser window stays open for you (close it when done)." -ForegroundColor Green }
             else { Write-Host "  [CDP] Automation did not finish - the browser window stays open: complete the login there, then close it." -ForegroundColor Yellow }
         }
     }

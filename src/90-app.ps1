@@ -209,10 +209,16 @@ function Show-SettingsMenu {
     while ($true) {
         $c = $Global:Config
         $ssoText = if ($c.SsoAutomation) { "AUTOMATIC - KeePass + browser, asks nothing" } else { "MANUAL - you log in in the browser" }
+        $afterLoginLabel = switch ($c.SsoAfterLogin) {
+            'Minimize' { 'MINIMIZE - keep logged in, minimize window' }
+            'Keep'     { 'KEEP OPEN - leave browser window as is' }
+            default    { 'CLOSE - close browser after login' }
+        }
         $options = @(
             "SSO login: $ssoText",
             "SSO automation browser: $($c.SsoBrowser)",
             "SSO passkey window: $(Get-SsoPasskeyLabel)",
+            "SSO browser after login: $afterLoginLabel",
             "Window at start: $($c.WindowMode)",
             "BG patching analysis client: $(if ($c.PatchingClient) { $c.PatchingClient } else { '(not set - report locked)' })",
             "Minor upgrade sheet client: $(if ($c.MinorSheetClient) { $c.MinorSheetClient } else { '(not set - report locked)' })",
@@ -229,20 +235,21 @@ function Show-SettingsMenu {
             0 { $c.SsoAutomation = -not [bool]$c.SsoAutomation }
             1 { $c.SsoBrowser = if ($c.SsoBrowser -eq 'Chrome') { 'Edge' } else { 'Chrome' } }
             2 { $c.SsoPasskey = switch (Get-SsoPasskeyChoice) { 'Manual' { 'SecurityKey' } 'SecurityKey' { 'Phone' } default { 'Manual' } } }
-            3 {
+            3 { $c.SsoAfterLogin = switch ($c.SsoAfterLogin) { 'Close' { 'Minimize' } 'Minimize' { 'Keep' } default { 'Close' } } }
+            4 {
                 $c.WindowMode = if ($c.WindowMode -eq 'Maximized') { 'Normal' } else { 'Maximized' }
                 Invoke-ConsoleWindowMode -Restore
             }
-            4 { Select-ClientSetting -Key 'PatchingClient' -Title 'BG patching analysis'; continue }
-            5 { Select-ClientSetting -Key 'MinorSheetClient' -Title 'Minor upgrade sheet'; continue }
-            6 { $n = "$(Read-Host "Max servers patched per day (1-50, now $(Get-MinorSheetMaxPerDay))")".Trim() -as [int]; if ($n -ge 1 -and $n -le 50) { $c.MaxPatchPerDay = $n } else { continue } }
-            7 { Edit-AWSConfigFile; continue }
-            8 { Show-RequiredPrograms; continue }
-            9 { if (Clear-AwsSignInCache) { $global:RestartSessionSelection = $true; return }; continue }
+            5 { Select-ClientSetting -Key 'PatchingClient' -Title 'BG patching analysis'; continue }
+            6 { Select-ClientSetting -Key 'MinorSheetClient' -Title 'Minor upgrade sheet'; continue }
+            7 { $n = "$(Read-Host "Max servers patched per day (1-50, now $(Get-MinorSheetMaxPerDay))")".Trim() -as [int]; if ($n -ge 1 -and $n -le 50) { $c.MaxPatchPerDay = $n } else { continue } }
+            8 { Edit-AWSConfigFile; continue }
+            9 { Show-RequiredPrograms; continue }
+            10 { if (Clear-AwsSignInCache) { $global:RestartSessionSelection = $true; return }; continue }
             default { return }
         }
         [void](Save-UserSettings)
-        Write-Log "Settings changed: SsoAutomation=$($c.SsoAutomation); SsoBrowser=$($c.SsoBrowser); SsoPasskey=$(Get-SsoPasskeyChoice); WindowMode=$($c.WindowMode)" -ForegroundColor Gray
+        Write-Log "Settings changed: SsoAutomation=$($c.SsoAutomation); SsoBrowser=$($c.SsoBrowser); SsoPasskey=$(Get-SsoPasskeyChoice); SsoAfterLogin=$($c.SsoAfterLogin); WindowMode=$($c.WindowMode)" -ForegroundColor Gray
     }
 }
 
