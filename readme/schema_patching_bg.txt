@@ -39,8 +39,14 @@ A) DATA PATCHOWANIA (okno serwisowe), może być kilka linii:
 
    - (PROD) w linii       = data dla środowiska PROD
    - (NON-PROD) w linii   = data dla środowiska NONPROD
-   - bez znacznika        = data bez środowiska
-   - jedna jedyna data w tekście dotyczy wszystkiego
+   - bez znacznika        = data bez środowiska (dotyczy wszystkiego, gdy pasuje jako jedyna)
+   - wiele profili/labów w jednym zgłoszeniu: jeśli etykieta linii pasuje do nazwy
+     aktywnego profilu AWS, skrypt sam zawęzi wybór dat do linii tego profilu
+     (nie trzeba ręcznie wycinać pozostałych linii)
+   - twarde spacje (NBSP z Teams/Outlook) są czyszczone automatycznie
+   - w menu środowiska dostępny jest tryb "Separate report per environment"
+     (1 pobranie z AWS + 1 wklejenie -> osobne pliki CSV dla PROD i NONPROD)
+   - ostatnio wklejony tekst jest pamiętany w sesji ("Reuse last pasted text")
    - data trafia do kolumny "Maintenance Window" dla instancji
      swojego środowiska (środowisko wynika z nazwy instancji,
      wzorce: PatchingEnvPatterns w rds_bg_manager.settings.json)

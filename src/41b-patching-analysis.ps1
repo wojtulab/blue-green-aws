@@ -42,19 +42,21 @@ function global:ConvertFrom-PatchingRequestText {
     # arrows: Unicode arrow, ->, =>, and en/em dash + '>' (what a ticket editor makes of '->')
     $arrow = '(?:' + [char]0x2192 + '|-+>|=>|' + [char]0x2013 + '>|' + [char]0x2014 + '>)'
     foreach ($raw in @("$Text" -split "`r?`n")) {
-        $line = $raw -replace '^\s*\d+[.)]\s*', ''
+        # Normalize non-breaking spaces (Teams/Outlook/Jira copy-paste) to regular ASCII spaces
+        $cleanRaw = "$raw" -replace "[\u00A0\u2007\u202F]", ' '
+        $line = $cleanRaw -replace '^\s*\d+[.)]\s*', ''
         if ($line -match '(?i)^(.*?)planned\s+date\s*:?\s*([^\s:-].*?)\s*(?:-\s*confirmed)?\s*$') {
-            $label = $Matches[1].Trim()
-            $date = $Matches[2].Trim()   # before the next -match: it overwrites $Matches
+            $label = ($Matches[1] -replace '\s{2,}', ' ').Trim()
+            $date = ($Matches[2] -replace '\s{2,}', ' ').Trim()   # before the next -match: it overwrites $Matches
             $confirmed = $line -match '(?i)confirmed\s*$'
-            $envName = if ($label -match '(?i)non[-\s]?prod') { 'NONPROD' } elseif ($label -match '(?i)\bprod\b') { 'PROD' } else { '' }
+            $envName = if ($label -match '(?i)\b(non[-\s]?prod|pre[-\s]?prod|preprod|staging|stg|uat|qa|test|dev)\b') { 'NONPROD' } elseif ($label -match '(?i)\bprod\b') { 'PROD' } else { '' }
             $windows.Add([PSCustomObject]@{ Label = $label.TrimEnd(':'); Env = $envName; Date = $date; Confirmed = $confirmed })
             continue
         }
         $line = ($line -replace '\[[^\]]*\]\([^)]*\)', ' ') -replace '\([^)]*\)', ' '
         if ($line -notmatch "^\s*RDS\s+([A-Za-z0-9-]+)\s+(.*?)$arrow\s*(.+?)\s*$") {
             # not understood: report it when it looks like data (an arrow, 'RDS <x> ... digit', or 'planned')
-            if ($line -match $arrow -or $line -match '(?i)^\s*RDS\s+\S+.*\d' -or $line -match '(?i)planned') { $skipped.Add($raw.Trim()) }
+            if ($line -match $arrow -or $line -match '(?i)^\s*RDS\s+\S+.*\d' -or $line -match '(?i)planned') { $skipped.Add($cleanRaw.Trim()) }
             continue
         }
         $family = Get-PatchingEngineFamily $Matches[1]
@@ -70,17 +72,44 @@ function global:ConvertFrom-PatchingRequestText {
     return [PSCustomObject]@{ Targets = $targets; Windows = $windows.ToArray(); Window = ''; Skipped = $skipped.ToArray(); Duplicates = $dups.ToArray(); Raw = "$Text" }
 }
 
+function global:Get-PatchingProfileWindows {
+    <#
+    .DESCRIPTION
+    When a pasted ticket holds dates for multiple profiles/accounts, narrows the window list to lines whose Label
+    best matches identifying tokens of -ProfileName (highest token score > 0; generic words like prod/nonprod/test/
+    aws/rds/ro/rw are ignored). If no line matches the profile name, returns all windows unchanged.
+    #>
+    param([object[]]$Windows, [string]$ProfileName = '')
+    $list = @($Windows | Where-Object { $_ })
+    if ($list.Count -le 1 -or [string]::IsNullOrWhiteSpace($ProfileName)) { return $list }
+    $generic = @('aws', 'rds', 'sso', 'ro', 'rw', 'readonly', 'admin', 'poweruser', 'prod', 'nonprod', 'non', 'test', 'dev', 'uat', 'stg', 'stage', 'int', 'qa', 'live', 'db', 'dba', 'eu', 'us', 'ap', 'west', 'east', 'central', 'north', 'south')
+    $tokens = @($ProfileName -split '[^A-Za-z0-9]+' | Where-Object { $_.Length -ge 3 -and $generic -notcontains $_.ToLowerInvariant() } | Select-Object -Unique)
+    if ($tokens.Count -eq 0) { return $list }
+    $scored = @($list | ForEach-Object {
+        $lbl = [string]$_.Label
+        $score = 0
+        foreach ($tok in $tokens) {
+            if ($lbl -match ("(?i)(?<![A-Za-z0-9])" + [regex]::Escape($tok) + "(?![A-Za-z0-9])")) { $score++ }
+        }
+        [PSCustomObject]@{ Win = $_; Score = $score }
+    })
+    $maxScore = ($scored | Measure-Object -Property Score -Maximum).Maximum
+    if ($maxScore -gt 0) { return @($scored | Where-Object { $_.Score -eq $maxScore } | ForEach-Object { $_.Win }) }
+    return $list
+}
+
 function global:Get-PatchingWindow {
     <#
     .DESCRIPTION
-    Maintenance window text for an environment: the date labelled with that environment; else the only date in the
-    text; else the only unlabeled date (when no date has an environment); else the manual default (Request.Window); else ''.
+    Maintenance window text for an environment: optionally narrowed to lines matching -ProfileName first, then
+    the date labelled with that environment; else the only date for this profile/text; else the only unlabeled date
+    (when no date has an environment); else the manual default (Request.Window); else ''.
     #>
-    param($Request, [string]$EnvName = '')
+    param($Request, [string]$EnvName = '', [string]$ProfileName = '')
     if (-not $Request) { return '' }
-    $w = @($Request.Windows | Where-Object { $_ })   # manual entry has no Windows
+    $w = @(Get-PatchingProfileWindows -Windows @($Request.Windows) -ProfileName $ProfileName)   # manual entry has no Windows
     if ($EnvName) { $hit = @($w | Where-Object { $_.Env -eq $EnvName }); if ($hit.Count -eq 1) { return [string]$hit[0].Date } }
-    # one date in the text applies to everything - unless it is labelled with another environment
+    # one date in the text (or narrowed to this profile) applies to everything - unless it is labelled with another environment
     if ($w.Count -eq 1 -and (-not $w[0].Env -or -not $EnvName)) { return [string]$w[0].Date }
     $free = @($w | Where-Object { -not $_.Env })
     if ($free.Count -eq 1 -and -not @($w | Where-Object { $_.Env }).Count) { return [string]$free[0].Date }
@@ -150,7 +179,8 @@ function global:Get-PatchingAnalysisRows {
         [hashtable]$SnagviewMap = @{},
         [string[]]$PreviousIds = $null,
         [object[]]$Deployments = @(),
-        [System.Collections.IDictionary]$EnvPatterns = $null
+        [System.Collections.IDictionary]$EnvPatterns = $null,
+        [string]$ProfileName = ''
     )
     $bg = Get-PatchingBlueGreenMembers -Deployments $Deployments
     $greens = $bg.Greens
@@ -167,7 +197,7 @@ function global:Get-PatchingAnalysisRows {
         $current = [string]$inst.EngineVersion
         $status = [string]$inst.DBInstanceStatus
         $comments = [System.Collections.Generic.List[string]]::new()
-        $window = Get-PatchingWindow -Request $Request -EnvName (Get-PatchingEnvironment -Id $id -Patterns $EnvPatterns)
+        $window = Get-PatchingWindow -Request $Request -EnvName (Get-PatchingEnvironment -Id $id -Patterns $EnvPatterns) -ProfileName $ProfileName
 
         $mine = @($Pending | Where-Object { $_.InstanceID -eq $id })
         $os = @($mine | Where-Object { $_.Action -eq 'system-update' })
@@ -299,19 +329,27 @@ function global:Get-PatchingRequestFindings {
     Validates a parsed request against the profile's instances. Returns @{ Level = 'ERROR'|'WARN'|'OK'; Text }.
     ERROR = something in the text was not understood or no data; WARN = understood but suspicious.
     #>
-    param($Request, [object[]]$Instances = @())
+    param($Request, [object[]]$Instances = @(), [string]$ProfileName = '', [string]$SelectedEnv = '')
     $f = [System.Collections.Generic.List[object]]::new()
     $add = { param($l, $t) $f.Add([PSCustomObject]@{ Level = $l; Text = $t }) }
     foreach ($l in @($Request.Skipped)) { & $add 'ERROR' "not understood: $l" }
     foreach ($d in @($Request.Duplicates)) { & $add 'WARN' "engine '$d' given twice - the last line is used" }
-    $wins = @($Request.Windows | Where-Object { $_ })
+    $allWins = @($Request.Windows | Where-Object { $_ })
+    $wins = @(Get-PatchingProfileWindows -Windows $allWins -ProfileName $ProfileName)
+    if ($SelectedEnv -and $SelectedEnv -notin 'ALL', 'SPLIT') {
+        $envWins = @($wins | Where-Object { $_.Env -eq $SelectedEnv })
+        if ($envWins.Count -gt 0) { $wins = $envWins }
+    }
     if (-not $wins.Count -and -not $Request.Window) { & $add 'WARN' "no 'planned date' line - Maintenance Window stays empty" }
     foreach ($w in $wins) {
         if ($w.Date -notmatch '\d{1,2}\.\d{1,2}\.\d{4}') { & $add 'WARN' "date without dd.mm.yyyy: '$($w.Date)' ($($w.Label))" }
         if (-not $w.Confirmed) { & $add 'WARN' "date not marked confirmed: '$($w.Date)' ($($w.Label))" }
     }
     if ($wins.Count -gt 1 -and @($wins | Where-Object { -not $_.Env }).Count) {
-        & $add 'WARN' "date line(s) without (PROD)/(NON-PROD): $((@($wins | Where-Object { -not $_.Env } | ForEach-Object { $_.Label + ' ' + $_.Date })) -join '; ') - used only when no date has an environment"
+        $hasSelected = ($SelectedEnv -and $SelectedEnv -notin 'ALL', 'SPLIT' -and (Get-PatchingWindow -Request $Request -EnvName $SelectedEnv -ProfileName $ProfileName))
+        if (-not $hasSelected) {
+            & $add 'WARN' "date line(s) without (PROD)/(NON-PROD): $((@($wins | Where-Object { -not $_.Env } | ForEach-Object { $_.Label + ' ' + $_.Date })) -join '; ') - used only when no date has an environment"
+        }
     }
     foreach ($g in @($wins | Where-Object { $_.Env } | Group-Object Env | Where-Object { $_.Count -gt 1 })) {
         & $add 'WARN' "two dates for $($g.Name) ($((@($g.Group.Date)) -join '; ')) - Maintenance Window stays empty"
@@ -342,15 +380,25 @@ function global:Format-PatchingRequestSummary {
     Plain-words summary of how the text was understood: dates per environment and, per engine, the change and how
     many instances of this profile it applies to. Returns @{ Text; Color } lines.
     #>
-    param($Request, [object[]]$Instances = @())
+    param($Request, [object[]]$Instances = @(), [string]$ProfileName = '', [string]$SelectedEnv = '')
     $o = [System.Collections.Generic.List[object]]::new()
     $add = { param($t, $c) $o.Add([PSCustomObject]@{ Text = $t; Color = $c }) }
     & $add 'Dates (maintenance window):' 'White'
     $wins = @($Request.Windows | Where-Object { $_ })
     if ($wins.Count) {
+        $profWins = @(Get-PatchingProfileWindows -Windows $wins -ProfileName $ProfileName)
         foreach ($w in $wins) {
             $envText = if ($w.Env) { $w.Env } else { '(no environment)' }
-            & $add ("  {0,-16} {1}{2}   <- {3}" -f $envText, $w.Date, $(if ($w.Confirmed) { ' (confirmed)' } else { ' (NOT confirmed)' }), $w.Label) 'Gray'
+            $inProf = ($profWins -contains $w)
+            $usedForEnv = $inProf -and (-not $SelectedEnv -or $SelectedEnv -in 'ALL', 'SPLIT' -or -not $w.Env -or $w.Env -eq $SelectedEnv)
+            if ($ProfileName -or ($SelectedEnv -and $SelectedEnv -notin 'ALL', 'SPLIT')) {
+                $tag = if ($usedForEnv) { ' [USED]' } else { ' [other profile/env - ignored]' }
+                $col = if ($usedForEnv) { 'Green' } else { 'DarkGray' }
+            } else {
+                $tag = ''
+                $col = 'Gray'
+            }
+            & $add ("  {0,-16} {1}{2}   <- {3}{4}" -f $envText, $w.Date, $(if ($w.Confirmed) { ' (confirmed)' } else { ' (NOT confirmed)' }), $w.Label, $tag) $col
         }
     } elseif ($Request.Window) { & $add "  $($Request.Window)   (entered manually)" 'Gray' }
     else { & $add '  none' 'Yellow' }
@@ -399,12 +447,12 @@ function global:Confirm-PatchingRequest {
     The user accepts, edits the pasted text (editor), edits the normalized text, pastes again, or cancels; after
     every change the text is read again and shown again. Returns the accepted request or $null.
     #>
-    param($Request, [object[]]$Instances = @(), [scriptblock]$ReadText, [scriptblock]$EditText = { param($t) Edit-PatchingText -Text $t })
+    param($Request, [object[]]$Instances = @(), [scriptblock]$ReadText, [scriptblock]$EditText = { param($t) Edit-PatchingText -Text $t }, [string]$ProfileName = '', [string]$SelectedEnv = '')
     while ($true) {
-        $findings = @(Get-PatchingRequestFindings -Request $Request -Instances $Instances)
+        $findings = @(Get-PatchingRequestFindings -Request $Request -Instances $Instances -ProfileName $ProfileName -SelectedEnv $SelectedEnv)
         Write-Host ""
         Write-Host "HOW THE SCRIPT UNDERSTOOD THE TEXT:" -ForegroundColor Cyan
-        foreach ($l in @(Format-PatchingRequestSummary -Request $Request -Instances $Instances)) { Write-Host "  $($l.Text)" -ForegroundColor $l.Color }
+        foreach ($l in @(Format-PatchingRequestSummary -Request $Request -Instances $Instances -ProfileName $ProfileName -SelectedEnv $SelectedEnv)) { Write-Host "  $($l.Text)" -ForegroundColor $l.Color }
         Write-Host "Validation:" -ForegroundColor Cyan
         foreach ($x in $findings) {
             $c = switch ($x.Level) { 'ERROR' { 'Red' } 'WARN' { 'Yellow' } default { 'Green' } }
@@ -455,30 +503,48 @@ function global:Read-PatchingRequest {
     Asks for the customer's answer: pasted text / .txt file, manual input per engine, or none (list for the request).
     Returns a ConvertFrom-PatchingRequestText-shaped object, @{} targets for "none", $null when cancelled.
     #>
-    param([object[]]$Instances = @())
-    $opts = @('Paste customer answer (or path to .txt)', 'Enter target versions manually (per engine)', 'No data yet (list for the request)', 'Cancel')
-    $r = Resolve-MenuResult -Result (Show-Menu -Title 'BG patching analysis: target versions' -Options $opts) -Count $opts.Count -ExcludeLast 1
+    param([object[]]$Instances = @(), [string]$ProfileName = '', [string]$SelectedEnv = '')
+    $hasCached = (-not [string]::IsNullOrWhiteSpace([string]$script:LastPatchingRequestRaw))
+    $opts = [System.Collections.Generic.List[string]]::new()
+    $opts.Add('Paste customer answer (or path to .txt)')
+    if ($hasCached) { $opts.Add("Reuse last pasted text (from $($script:LastPatchingRequestAt))") }
+    $opts.Add('Enter target versions manually (per engine)')
+    $opts.Add('No data yet (list for the request)')
+    $opts.Add('Cancel')
+    $r = Resolve-MenuResult -Result (Show-Menu -Title 'BG patching analysis: target versions' -Options $opts.ToArray()) -Count $opts.Count -ExcludeLast 1
     if ($r.Action -ne 'Selected') { return $null }
-    switch ($r.Index) {
-        0 {
-            $text = Read-PatchingText
-            if ($null -eq $text) { return $null }
-            return Confirm-PatchingRequest -Request (ConvertFrom-PatchingRequestText -Text $text) -Instances $Instances -ReadText { Read-PatchingText }
+    $choice = $opts[$r.Index]
+    if ($choice -like 'Paste customer answer*') {
+        $text = Read-PatchingText
+        if ($null -eq $text) { return $null }
+        $req = Confirm-PatchingRequest -Request (ConvertFrom-PatchingRequestText -Text $text) -Instances $Instances -ReadText { Read-PatchingText } -ProfileName $ProfileName -SelectedEnv $SelectedEnv
+        if ($req -and -not [string]::IsNullOrWhiteSpace([string]$req.Raw)) {
+            $script:LastPatchingRequestRaw = [string]$req.Raw
+            $script:LastPatchingRequestAt = (Get-Date -Format 'HH:mm')
         }
-        1 {
-            $targets = @{}
-            foreach ($g in @($Instances | Where-Object { $_.Engine } | Group-Object { Get-PatchingEngineFamily $_.Engine } | Sort-Object Name)) {
-                $versions = (@($g.Group | ForEach-Object { [string]$_.EngineVersion } | Sort-Object -Unique)) -join ', '
-                $a = "$(Read-Host "$($g.Name) (current: $versions) - target version, 'os' = OS Update only, Enter = no data")".Trim()
-                if (-not $a) { continue }
-                $os = $a -eq 'os'
-                $targets[$g.Name] = [PSCustomObject]@{ From = ''; To = $(if ($os) { '' } else { $a }); OSOnly = $os }
-            }
-            $w = "$(Read-Host 'Maintenance window text (e.g. 18.11.2026 09:00-11:00 AM CEST), Enter = empty')".Trim()
-            return [PSCustomObject]@{ Targets = $targets; Windows = @(); Window = $w; Skipped = @(); Duplicates = @() }
-        }
-        default { return [PSCustomObject]@{ Targets = @{}; Windows = @(); Window = ''; Skipped = @(); Duplicates = @() } }
+        return $req
     }
+    if ($choice -like 'Reuse last pasted text*') {
+        $req = Confirm-PatchingRequest -Request (ConvertFrom-PatchingRequestText -Text $script:LastPatchingRequestRaw) -Instances $Instances -ReadText { Read-PatchingText } -ProfileName $ProfileName -SelectedEnv $SelectedEnv
+        if ($req -and -not [string]::IsNullOrWhiteSpace([string]$req.Raw)) {
+            $script:LastPatchingRequestRaw = [string]$req.Raw
+            $script:LastPatchingRequestAt = (Get-Date -Format 'HH:mm')
+        }
+        return $req
+    }
+    if ($choice -like 'Enter target versions manually*') {
+        $targets = @{}
+        foreach ($g in @($Instances | Where-Object { $_.Engine } | Group-Object { Get-PatchingEngineFamily $_.Engine } | Sort-Object Name)) {
+            $versions = (@($g.Group | ForEach-Object { [string]$_.EngineVersion } | Sort-Object -Unique)) -join ', '
+            $a = "$(Read-Host "$($g.Name) (current: $versions) - target version, 'os' = OS Update only, Enter = no data")".Trim()
+            if (-not $a) { continue }
+            $os = $a -eq 'os'
+            $targets[$g.Name] = [PSCustomObject]@{ From = ''; To = $(if ($os) { '' } else { $a }); OSOnly = $os }
+        }
+        $w = "$(Read-Host 'Maintenance window text (e.g. 18.11.2026 09:00-11:00 AM CEST), Enter = empty')".Trim()
+        return [PSCustomObject]@{ Targets = $targets; Windows = @(); Window = $w; Skipped = @(); Duplicates = @() }
+    }
+    return [PSCustomObject]@{ Targets = @{}; Windows = @(); Window = ''; Skipped = @(); Duplicates = @() }
 }
 
 function Test-ClientMatch {
@@ -498,22 +564,29 @@ function Show-PatchingAnalysis {
     # Environment split (PROD / NONPROD...) by instance name, patterns from PatchingEnvPatterns in the settings file.
     $patterns = $Global:Config.PatchingEnvPatterns
     $envName = 'ALL'
+    $splitMode = $false
     if ($patterns -is [System.Collections.IDictionary] -and $patterns.Count) {
-        $opts = @(@($patterns.Keys) + 'ALL (whole profile)' + 'Back')
-        $r = Resolve-MenuResult -Result (Show-Menu -Title 'BG patching analysis: environment' -Options $opts) -Count $opts.Count -ExcludeLast 1
+        $envKeys = @($patterns.Keys)
+        $opts = [System.Collections.Generic.List[string]]::new()
+        foreach ($ek in $envKeys) { $opts.Add([string]$ek) }
+        if ($envKeys.Count -gt 1) { $opts.Add("Separate report per environment ($($envKeys -join ' + '))") }
+        $opts.Add('ALL (whole profile)')
+        $opts.Add('Back')
+        $r = Resolve-MenuResult -Result (Show-Menu -Title 'BG patching analysis: environment' -Options $opts.ToArray()) -Count $opts.Count -ExcludeLast 1
         if ($r.Action -ne 'Selected') { return }
-        if ($r.Index -lt $patterns.Count) { $envName = [string]@($patterns.Keys)[$r.Index] }
+        if ($r.Index -lt $envKeys.Count) { $envName = [string]$envKeys[$r.Index] }
+        elseif ($envKeys.Count -gt 1 -and $r.Index -eq $envKeys.Count) { $envName = 'SPLIT'; $splitMode = $true }
     }
-    $reportName = if ($envName -eq 'ALL') { 'PatchingAnalysis' } else { "PatchingAnalysis-$envName" }
 
     Show-Header
-    Write-Host "BG PATCHING ANALYSIS - profile $global:AWSProfile - $envName" -ForegroundColor Yellow
+    Write-Host "BG PATCHING ANALYSIS - profile $global:AWSProfile - $(if ($splitMode) { 'SEPARATE PER ENVIRONMENT' } else { $envName })" -ForegroundColor Yellow
     try {
-        $instances = @(Get-CachedRDSInstances -Force)
-        if ($envName -ne 'ALL') {
-            $other = @($instances | Where-Object { -not (Get-PatchingEnvironment -Id $_.DBInstanceIdentifier -Patterns $patterns) })
+        $allInstances = @(Get-CachedRDSInstances -Force)
+        $instances = $allInstances
+        if (-not $splitMode -and $envName -ne 'ALL') {
+            $other = @($allInstances | Where-Object { -not (Get-PatchingEnvironment -Id $_.DBInstanceIdentifier -Patterns $patterns) })
             if ($other.Count) { Write-Host "Matching no environment pattern (only in ALL): $(@($other.DBInstanceIdentifier) -join ', ')" -ForegroundColor Yellow }
-            $instances = @($instances | Where-Object { (Get-PatchingEnvironment -Id $_.DBInstanceIdentifier -Patterns $patterns) -eq $envName })
+            $instances = @($allInstances | Where-Object { (Get-PatchingEnvironment -Id $_.DBInstanceIdentifier -Patterns $patterns) -eq $envName })
         }
         if ($instances.Count -eq 0) {
             Write-Host "No instances found." -ForegroundColor Yellow
@@ -531,20 +604,37 @@ function Show-PatchingAnalysis {
 
     # green instances of unfinished deployments are not in the report - leave them out of the text check too
     $greens = (Get-PatchingBlueGreenMembers -Deployments @($deployments)).Greens
-    $request = Read-PatchingRequest -Instances @($instances | Where-Object { -not $greens.ContainsKey([string]$_.DBInstanceIdentifier) -and [string]$_.DBInstanceIdentifier -notmatch '-old\d+$' })
+    $request = Read-PatchingRequest -Instances @($instances | Where-Object { -not $greens.ContainsKey([string]$_.DBInstanceIdentifier) -and [string]$_.DBInstanceIdentifier -notmatch '-old\d+$' }) -ProfileName ([string]$global:AWSProfile) -SelectedEnv $envName
     if ($null -eq $request) { return }
     $map = if ($Global:Config.SnagviewMap -is [hashtable]) { $Global:Config.SnagviewMap } else { @{} }
-    foreach ($w in @($request.Windows | Where-Object { $_ })) { Write-Host ("Window in the text: {0} | {1} | {2}" -f $w.Label, $(if ($w.Env) { $w.Env } else { '(no environment)' }), $w.Date) -ForegroundColor DarkGray }
-    $rows = @(Get-PatchingAnalysisRows -Instances $instances -Pending $pending -Request $request -SnagviewMap $map -PreviousIds (Get-PatchingPreviousIds -ReportName $reportName) -Deployments @($deployments) -EnvPatterns $patterns)
+    $targetEnvs = if ($splitMode) { @($patterns.Keys) } else { @($envName) }
+    foreach ($curEnv in $targetEnvs) {
+        $curInstances = if ($curEnv -eq 'ALL') { $instances } else { @($allInstances | Where-Object { (Get-PatchingEnvironment -Id $_.DBInstanceIdentifier -Patterns $patterns) -eq $curEnv }) }
+        if ($curInstances.Count -eq 0) {
+            Write-Host ""
+            Write-Host "[$curEnv] No instances match this environment - skipped." -ForegroundColor Yellow
+            continue
+        }
+        $reportName = if ($curEnv -eq 'ALL') { 'PatchingAnalysis' } else { "PatchingAnalysis-$curEnv" }
+        if ($splitMode) {
+            Write-Host ""
+            Write-Host "==================================================" -ForegroundColor Cyan
+            Write-Host "  REPORT: $curEnv ($($curInstances.Count) instance(s))" -ForegroundColor Cyan
+            Write-Host "==================================================" -ForegroundColor Cyan
+        }
+        $effWin = Get-PatchingWindow -Request $request -EnvName $(if ($curEnv -eq 'ALL') { '' } else { $curEnv }) -ProfileName ([string]$global:AWSProfile)
+        if ($effWin) { Write-Host "Maintenance Window ($curEnv): $effWin" -ForegroundColor DarkGray }
+        $rows = @(Get-PatchingAnalysisRows -Instances $curInstances -Pending $pending -Request $request -SnagviewMap $map -PreviousIds (Get-PatchingPreviousIds -ReportName $reportName) -Deployments @($deployments) -EnvPatterns $patterns -ProfileName ([string]$global:AWSProfile))
 
-    Write-Host ""
-    Write-Host ("  {0,-24} {1,-12} {2,-14} {3,-16} {4,-3} {5,-3} {6,-36} {7,-8} {8}" -f 'Instance ID', 'Engine', 'Current', 'Upgrade', 'OS', 'Sto', 'Blue Green needed', 'List', 'Snagview / Comments')
-    Write-Host "  $('-' * 140)" -ForegroundColor DarkGray
-    foreach ($r in $rows) {
-        $color = if ($r.'List change') { 'Magenta' } elseif ($r.'Blue Green needed' -like 'N*') { 'Red' } elseif ($r.'Blue Green needed' -like 'TBD*') { 'Yellow' } else { 'Gray' }
-        Write-Host ("  {0,-24} {1,-12} {2,-14} {3,-16} {4,-3} {5,-3} {6,-36} {7,-8} {8}" -f $r.'Instance ID', $r.Engine, $r.'Current Version', $r.'Upgrade Versions', $r.'OS Update', $r.'Storage Optimization available', $r.'Blue Green needed', $r.'List change', "$($r.'Snagview name')  $($r.Comments)") -ForegroundColor $color
+        Write-Host ""
+        Write-Host ("  {0,-24} {1,-12} {2,-14} {3,-16} {4,-3} {5,-3} {6,-36} {7,-8} {8}" -f 'Instance ID', 'Engine', 'Current', 'Upgrade', 'OS', 'Sto', 'Blue Green needed', 'List', 'Snagview / Comments')
+        Write-Host "  $('-' * 140)" -ForegroundColor DarkGray
+        foreach ($r in $rows) {
+            $color = if ($r.'List change') { 'Magenta' } elseif ($r.'Blue Green needed' -like 'N*') { 'Red' } elseif ($r.'Blue Green needed' -like 'TBD*') { 'Yellow' } else { 'Gray' }
+            Write-Host ("  {0,-24} {1,-12} {2,-14} {3,-16} {4,-3} {5,-3} {6,-36} {7,-8} {8}" -f $r.'Instance ID', $r.Engine, $r.'Current Version', $r.'Upgrade Versions', $r.'OS Update', $r.'Storage Optimization available', $r.'Blue Green needed', $r.'List change', "$($r.'Snagview name')  $($r.Comments)") -ForegroundColor $color
+        }
+        Write-Host ""
+        Write-Host "  BG: N for oracle / unsupported engine / RR / stopped / nothing to patch; TBD = no target version from the customer." -ForegroundColor DarkGray
+        Export-Report -Data $rows -DefaultFileName $reportName -Format CSV -TextColumns 'Current Version', 'Upgrade Versions'
     }
-    Write-Host ""
-    Write-Host "  BG: N for oracle / unsupported engine / RR / stopped / nothing to patch; TBD = no target version from the customer." -ForegroundColor DarkGray
-    Export-Report -Data $rows -DefaultFileName $reportName -Format CSV -TextColumns 'Current Version', 'Upgrade Versions'
 }
