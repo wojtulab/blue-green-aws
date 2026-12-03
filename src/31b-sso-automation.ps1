@@ -5,6 +5,8 @@
         [Parameter(Mandatory=$false)][string]$TargetBrowser = "Chrome",
         # F3 (access portal): log in, then LEAVE the window open for the user (also when the automation does not finish)
         [switch]$KeepOpen,
+        # Optional AWS portal URL (sso_start_url) to navigate to when keeping/minimizing the window after CLI login (replaces dead 127.0.0.1 callback page)
+        [Parameter(Mandatory=$false)][string]$PostLoginUrl = '',
         [Parameter(Mandatory=$false)][int]$Port = 0,   # 0 = the browser picks a free port (no clash with another debug session)
         # Hosts (exact, or *.host for subdomains; https only) where login, password and TOTP may be typed
         [Parameter(Mandatory=$false)][string[]]$AllowedHosts = @('*.awsapps.com', 'signin.aws', '*.signin.aws', 'signin.aws.amazon.com', '*.microsoftonline.com', 'login.microsoft.com', 'login.live.com')
@@ -795,27 +797,75 @@
         }
     } finally {
         Write-Log "SSO automation ended after $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $startTime) s: $(if ($endReason) { $endReason } else { 'error or Ctrl+C' })" -NoConsole
+        $proc = Resolve-SsoBrowserProcess -Process $proc -ProfileId $uniqueId
         $afterLogin = if ($Global:Config -and $Global:Config.SsoAfterLogin -in 'Close', 'Minimize', 'Keep') { [string]$Global:Config.SsoAfterLogin } else { 'Close' }
         $keepAfterSuccess = ($loginSucceeded -and ($KeepOpen -or $afterLogin -in 'Minimize', 'Keep'))
-        # Login done: close, minimize, or keep the browser window according to Settings (SsoAfterLogin)
+        # Login done: close, or navigate to the client's AWS portal and keep/minimize the browser window (Settings: SsoAfterLogin)
+        $portalOpened = $false
+        $minimized = $false
         if ($loginSucceeded -and -not $keepAfterSuccess) {
             try { [void](Send-CDPCommand -WebSocket $ws -Method "Browser.close" -TimeoutMs 1500) } catch { Write-RdsIgnored $_ }
-        } elseif ($loginSucceeded -and -not $KeepOpen -and $afterLogin -eq 'Minimize') {
-            $minimized = $false
-            try {
-                $winResp = Send-CDPCommand -WebSocket $ws -Method "Browser.getWindowForTarget" -TimeoutMs 1500
-                if ($winResp -and $winResp.result -and $null -ne $winResp.result.windowId) {
-                    [void](Send-CDPCommand -WebSocket $ws -Method "Browser.setWindowBounds" -Params @{ windowId = [int]$winResp.result.windowId; bounds = @{ windowState = 'minimized' } } -TimeoutMs 1500)
-                    $minimized = $true
-                }
-            } catch { Write-RdsIgnored $_ }
-            if (-not $minimized -and $global:IsWindowsOS -and $proc -and -not $proc.HasExited) {
+        } elseif ($loginSucceeded -and -not $KeepOpen -and $afterLogin -in 'Minimize', 'Keep') {
+            if ($PostLoginUrl -and $PostLoginUrl -like 'https://*') {
                 try {
-                    $proc.Refresh()
-                    if ($proc.MainWindowHandle -ne [IntPtr]::Zero -and ('RdsBg.Win32Window' -as [type])) {
-                        [void][RdsBg.Win32Window]::PostMessage($proc.MainWindowHandle, 0x0112, [IntPtr]0xF020, [IntPtr]::Zero)
+                    if (-not $ws -or $ws.State -ne [System.Net.WebSockets.WebSocketState]::Open) {
+                        $reConn = Connect-ActiveTabWebSocket -Port $Port -AllowedHosts $AllowedHosts
+                        if ($reConn) {
+                            if ($ws -and $ws -ne $reConn.WebSocket) { try { $ws.Dispose() } catch { Write-RdsIgnored $_ } }
+                            $ws = $reConn.WebSocket
+                            $activePage = $reConn.Page
+                        }
+                    }
+                    $navResp = Send-CDPCommand -WebSocket $ws -Method "Page.navigate" -Params @{ url = $PostLoginUrl } -TimeoutMs 2500
+                    if ($navResp -and $navResp.result -and -not $navResp.error -and -not $navResp.result.errorText) {
+                        $portalOpened = $true
                     }
                 } catch { Write-RdsIgnored $_ }
+            }
+            if ($afterLogin -eq 'Minimize') {
+                # 1. Prefer Browser-level CDP WebSocket (/json/version) where Browser.getWindowForTarget & setWindowBounds are officially supported
+                $bws = $null
+                try {
+                    $ver = Invoke-RestMethod -Uri ("http://127.0.0.1:" + $Port + "/json/version") -TimeoutSec 2 -ErrorAction Stop
+                    if ($ver -and $ver.webSocketDebuggerUrl) {
+                        $bws = [System.Net.WebSockets.ClientWebSocket]::new()
+                        $ctsB = [System.Threading.CancellationTokenSource]::new(2000)
+                        try { $bws.ConnectAsync([Uri]$ver.webSocketDebuggerUrl, $ctsB.Token).Wait() } finally { $ctsB.Dispose() }
+                        if ($bws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+                            $targetParams = if ($activePage -and $activePage.id) { @{ targetId = [string]$activePage.id } } else { @{} }
+                            $winResp = Send-CDPCommand -WebSocket $bws -Method "Browser.getWindowForTarget" -Params $targetParams -TimeoutMs 1500
+                            if ($winResp -and $winResp.result -and -not $winResp.error -and $null -ne $winResp.result.windowId) {
+                                $setResp = Send-CDPCommand -WebSocket $bws -Method "Browser.setWindowBounds" -Params @{ windowId = [int]$winResp.result.windowId; bounds = @{ windowState = 'minimized' } } -TimeoutMs 1500
+                                if ($setResp -and -not $setResp.error) { $minimized = $true }
+                            }
+                        }
+                    }
+                } catch { Write-RdsIgnored $_ } finally {
+                    if ($bws) { try { $bws.Dispose() } catch { Write-RdsIgnored $_ } }
+                }
+                # 2. Fallback: Page-level WebSocket
+                if (-not $minimized -and $ws -and $ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+                    try {
+                        $winResp = Send-CDPCommand -WebSocket $ws -Method "Browser.getWindowForTarget" -TimeoutMs 1500
+                        if ($winResp -and $winResp.result -and -not $winResp.error -and $null -ne $winResp.result.windowId) {
+                            $setResp = Send-CDPCommand -WebSocket $ws -Method "Browser.setWindowBounds" -Params @{ windowId = [int]$winResp.result.windowId; bounds = @{ windowState = 'minimized' } } -TimeoutMs 1500
+                            if ($setResp -and -not $setResp.error) { $minimized = $true }
+                        }
+                    } catch { Write-RdsIgnored $_ }
+                }
+                # 3. Fallback on Windows: Win32 ShowWindow(SW_MINIMIZE = 6) - independent of WindowMode setting
+                if (-not $minimized -and $global:IsWindowsOS -and $proc -and -not $proc.HasExited) {
+                    try {
+                        if (-not ('RdsBg.Win32ShowWindow' -as [type])) {
+                            Add-Type -Namespace RdsBg -Name Win32ShowWindow -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);'
+                        }
+                        $proc.Refresh()
+                        if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
+                            [void][RdsBg.Win32ShowWindow]::ShowWindow($proc.MainWindowHandle, 6)
+                            $minimized = $true
+                        }
+                    } catch { Write-RdsIgnored $_ }
+                }
             }
         }
         try {
@@ -844,8 +894,9 @@
                 if (Test-Path $tempDir) { Start-Sleep -Milliseconds 300 }
             }
         } else {
-            if ($loginSucceeded -and -not $KeepOpen -and $afterLogin -eq 'Minimize') { Write-Host "  [CDP] Logged in - browser minimized (stays open for you)." -ForegroundColor Green }
-            elseif ($loginSucceeded) { Write-Host "  [CDP] Logged in - the browser window stays open for you (close it when done)." -ForegroundColor Green }
+            $portalNote = if ($portalOpened) { " (AWS portal opened: $PostLoginUrl)" } else { "" }
+            if ($loginSucceeded -and -not $KeepOpen -and $afterLogin -eq 'Minimize' -and $minimized) { Write-Host "  [CDP] Logged in - browser minimized$portalNote." -ForegroundColor Green }
+            elseif ($loginSucceeded) { Write-Host "  [CDP] Logged in - the browser window stays open for you$portalNote." -ForegroundColor Green }
             else { Write-Host "  [CDP] Automation did not finish - the browser window stays open: complete the login there, then close it." -ForegroundColor Yellow }
         }
     }

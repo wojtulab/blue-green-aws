@@ -210,15 +210,15 @@ function Show-SettingsMenu {
         $c = $Global:Config
         $ssoText = if ($c.SsoAutomation) { "AUTOMATIC - KeePass + browser, asks nothing" } else { "MANUAL - you log in in the browser" }
         $afterLoginLabel = switch ($c.SsoAfterLogin) {
-            'Minimize' { 'MINIMIZE - keep logged in, minimize window' }
-            'Keep'     { 'KEEP OPEN - leave browser window as is' }
+            'Minimize' { 'MINIMIZE - open AWS portal, minimize window' }
+            'Keep'     { 'KEEP OPEN - open AWS portal, keep window' }
             default    { 'CLOSE - close browser after login' }
         }
         $options = @(
             "SSO login: $ssoText",
             "SSO automation browser: $($c.SsoBrowser)",
             "SSO passkey window: $(Get-SsoPasskeyLabel)",
-            "SSO browser after login: $afterLoginLabel",
+            "SSO automation after login: $afterLoginLabel",
             "Window at start: $($c.WindowMode)",
             "BG patching analysis client: $(if ($c.PatchingClient) { $c.PatchingClient } else { '(not set - report locked)' })",
             "Minor upgrade sheet client: $(if ($c.MinorSheetClient) { $c.MinorSheetClient } else { '(not set - report locked)' })",

@@ -65,7 +65,38 @@ function Start-SSOAutomation {
         }
         $hosts = @($hosts | ForEach-Object { "$_".Trim().ToLower() } | Where-Object { $_ } | Select-Object -Unique)
 
-        $result = Start-AutomatedBrowserSSO -StartUrl $Url -Credentials $cred -TargetBrowser $Global:Config.SsoBrowser -AllowedHosts $hosts -KeepOpen:$KeepOpen
+        $postLoginUrl = ''
+        if (-not $KeepOpen) {
+            try {
+                $cfg = if ($global:AWSConfigDataCache) { $global:AWSConfigDataCache } else { Get-AWSConfigData }
+                $sess = Get-ProfileSSOSession -ProfileName $ProfileName
+                $startUrl = if ($sess -and $cfg.SsoSessions -and $cfg.SsoSessions.ContainsKey($sess)) { [string]$cfg.SsoSessions[$sess].StartUrl } else { '' }
+                if (-not $startUrl) {
+                    # Legacy format: sso_start_url directly under [profile <name>]
+                    $cfgFile = Get-AWSConfigFilePath
+                    if ($cfgFile -and (Test-Path -LiteralPath $cfgFile)) {
+                        $targets = @($ProfileName, (Resolve-SSOLoginProfile -ProfileName $ProfileName)) | Where-Object { $_ } | Select-Object -Unique
+                        $inMatch = $false
+                        foreach ($ln in [System.IO.File]::ReadAllLines($cfgFile)) {
+                            $t = $ln.Trim()
+                            if ($t -match '^\[(?:profile\s+)?([^\]]+)\]$') {
+                                $inMatch = ($targets -contains $Matches[1].Trim())
+                            } elseif ($inMatch -and $t -match '^sso_start_url\s*=\s*(.+)$') {
+                                $startUrl = $Matches[1].Trim()
+                                break
+                            }
+                        }
+                    }
+                }
+                $su = $null
+                if ($startUrl -and [Uri]::TryCreate($startUrl, [UriKind]::Absolute, [ref]$su) -and $su.Scheme -eq 'https') {
+                    $sh = $su.Host.ToLowerInvariant()
+                    if ((Test-AwsOwnedHost -HostName $sh) -or ($explicitHosts -contains $sh)) { $postLoginUrl = $su.AbsoluteUri }
+                }
+            } catch { Write-RdsIgnored $_ }
+        }
+
+        $result = Start-AutomatedBrowserSSO -StartUrl $Url -Credentials $cred -TargetBrowser $Global:Config.SsoBrowser -AllowedHosts $hosts -KeepOpen:$KeepOpen -PostLoginUrl $postLoginUrl
         return [bool](@($result)[-1])
     } catch {
         Write-Log "SSO automation failed: $($_.Exception.Message)" -ForegroundColor Red

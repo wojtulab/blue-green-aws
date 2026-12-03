@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "767479b83f5d61ed2d3b9487a83763c3fba0d3fa650c89cec92d3b6a66c25d2f"
+      "sha256": "5a19a939735e55062fb2944bbe18066f8289bb5233221bad3ee54bf470b1cce7"
     },
     {
       "name": "10-core-base.ps1",
@@ -42,11 +42,11 @@
     },
     {
       "name": "31a-sso-automation.ps1",
-      "sha256": "ddcc145a71c476372cb31e92f887b9f546b1171a6b58534c56bf20b836545b2e"
+      "sha256": "bb3718a28e4880df2b706a5221f1e0bce3d1b916b5029dd0b19c1aca68115645"
     },
     {
       "name": "31b-sso-automation.ps1",
-      "sha256": "a8f814c01a66bef636dd1c4c7205b307dd97df635cc083b5eb253daa998f4dea"
+      "sha256": "59370a1356703d18b05e89afbefd6223a6ac3ee9dec0daa21bebf3858b71c32f"
     },
     {
       "name": "31c-sso-passkey.ps1",
@@ -138,7 +138,7 @@
     },
     {
       "name": "90-app.ps1",
-      "sha256": "4d923263c21695b758a6f4168365e127f52cea3448446f156047b0cc5510ecce"
+      "sha256": "c1db9031332bcc0600ba277e184779df0357868c176740b0c73cf261da224d28"
     },
     {
       "name": "90a-programs.ps1",
