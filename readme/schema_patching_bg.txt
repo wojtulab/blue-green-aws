@@ -47,6 +47,15 @@ A) DATA PATCHOWANIA (okno serwisowe), może być kilka linii:
    - w menu środowiska dostępny jest tryb "Separate report per environment"
      (1 pobranie z AWS + 1 wklejenie -> osobne pliki CSV dla PROD i NONPROD)
    - ostatnio wklejony tekst jest pamiętany w sesji ("Reuse last pasted text")
+   - ZAKRES SERWERÓW (scope): jeśli chcesz ograniczyć raport tylko do Twoich maszyn,
+     utwórz w katalogu clients\ pliki tekstowe (po jednej nazwie DBInstanceIdentifier
+     w linii; puste linie i # komentarze są ignorowane):
+       clients\scope_<nazwa_profilu>_PROD.txt
+       clients\scope_<nazwa_profilu>_NONPROD.txt
+     Możesz je też utworzyć i edytować w Notatniku prosto z menu
+     "Manage scope files". Maszyny spoza listy są pomijane; maszyna z listy, której
+     brak w AWS, dostanie w raporcie oznaczenie MISSING IN AWS.
+     Opcja "ALL (whole profile, ignore scope)" zawsze pokazuje pełną listę z AWS.
    - data trafia do kolumny "Maintenance Window" dla instancji
      swojego środowiska (środowisko wynika z nazwy instancji,
      wzorce: PatchingEnvPatterns w rds_bg_manager.settings.json)

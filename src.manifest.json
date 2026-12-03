@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "f2711510a41a450a4f5e6e2ff5c28a5630cdb53f6b4ac9426ae67a3b3c258ec4"
+      "sha256": "58af27380947ababf383fccbe0f91506562256b16aff6f7ff3094fc706004788"
     },
     {
       "name": "10-core-base.ps1",
@@ -70,7 +70,7 @@
     },
     {
       "name": "41b-patching-analysis.ps1",
-      "sha256": "88f6d054b97889767a88332e79878d2fffb75e8d746c5743587676b37052576c"
+      "sha256": "b434268d3574728099ae5aacde426a0ac032c4eaf4e7d71f8fc6f7b1437d56eb"
     },
     {
       "name": "41c-minor-upgrade-sheet.ps1",

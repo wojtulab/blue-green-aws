@@ -180,7 +180,9 @@ function global:Get-PatchingAnalysisRows {
         [string[]]$PreviousIds = $null,
         [object[]]$Deployments = @(),
         [System.Collections.IDictionary]$EnvPatterns = $null,
-        [string]$ProfileName = ''
+        [string]$ProfileName = '',
+        [string]$ForceEnv = '',
+        [string[]]$MissingScopeIds = @()
     )
     $bg = Get-PatchingBlueGreenMembers -Deployments $Deployments
     $greens = $bg.Greens
@@ -197,7 +199,8 @@ function global:Get-PatchingAnalysisRows {
         $current = [string]$inst.EngineVersion
         $status = [string]$inst.DBInstanceStatus
         $comments = [System.Collections.Generic.List[string]]::new()
-        $window = Get-PatchingWindow -Request $Request -EnvName (Get-PatchingEnvironment -Id $id -Patterns $EnvPatterns) -ProfileName $ProfileName
+        $rowEnv = if ($ForceEnv) { $ForceEnv } else { Get-PatchingEnvironment -Id $id -Patterns $EnvPatterns }
+        $window = Get-PatchingWindow -Request $Request -EnvName $rowEnv -ProfileName $ProfileName
 
         $mine = @($Pending | Where-Object { $_.InstanceID -eq $id })
         $os = @($mine | Where-Object { $_.Action -eq 'system-update' })
@@ -247,6 +250,17 @@ function global:Get-PatchingAnalysisRows {
             'Comments'                       = ($comments -join '; ')
             'Snagview name'                  = $snag
             'List change'                    = $(if ($null -ne $PreviousIds -and $PreviousIds -notcontains $id) { 'NEW' } else { '' })
+        })
+    }
+
+    foreach ($miss in @($MissingScopeIds | Where-Object { $_ -and -not $seen.ContainsKey($_) } | Sort-Object -Unique)) {
+        $seen[$miss] = $true
+        $rows.Add([PSCustomObject][ordered]@{
+            'Instance ID' = $miss; 'Engine' = ''; 'Current Version' = ''; 'Upgrade Versions' = ''; 'OS Update' = ''
+            'Storage Optimization available' = ''; 'Maintenance Window' = ''; 'Blue Green needed' = ''
+            'Comments' = 'listed in scope file, not found in AWS'
+            'Snagview name' = $(if ($map.ContainsKey($miss)) { [string]$map[$miss] } else { 'N/A' })
+            'List change' = 'MISSING IN AWS'
         })
     }
 
@@ -553,6 +567,92 @@ function Test-ClientMatch {
     return (-not [string]::IsNullOrWhiteSpace($Configured)) -and ($Session -eq $Configured)
 }
 
+function global:Get-PatchingScopeFilePath {
+    # Path to the local per-profile/per-environment scope file: clients\scope_<profile>_<ENV>.txt (never committed).
+    param([string]$ProfileName, [string]$EnvName, [string]$ClientsDir = '')
+    $dir = if ($ClientsDir) { $ClientsDir } else { Join-Path (Get-RdsRootPath) 'clients' }
+    $safeProf = Get-ExportSafeFileName -Name ([string]$ProfileName)
+    $safeEnv = Get-ExportSafeFileName -Name ([string]$EnvName)
+    return Join-Path $dir ("scope_{0}_{1}.txt" -f $safeProf, $safeEnv)
+}
+
+function global:Read-PatchingScopeList {
+    <#
+    .DESCRIPTION
+    Reads a scope file (one RDS Instance ID per line; blank lines and #/; comments ignored; first token before
+    tab/comma taken if pasted from a table). Returns $null when the file does not exist or has no entries (no filtering).
+    #>
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $out = [System.Collections.Generic.List[string]]::new()
+    $seen = @{}
+    foreach ($raw in [System.IO.File]::ReadAllLines($Path)) {
+        $line = ("$raw" -replace "[\u00A0\u2007\u202F]", ' ').Trim()
+        if (-not $line -or $line.StartsWith('#') -or $line.StartsWith(';')) { continue }
+        $id = ($line -split "[\t,;]")[0].Trim().Trim('"').Trim("'")
+        if (-not $id) { continue }
+        $key = $id.ToLowerInvariant()
+        if (-not $seen.ContainsKey($key)) {
+            $seen[$key] = $true
+            $out.Add($id)
+        }
+    }
+    if ($out.Count -eq 0) { return $null }
+    return $out.ToArray()
+}
+
+function global:Get-PatchingScopedInstances {
+    # Filters AWS instances to those listed in -ScopeIds (case-insensitive). Returns Matched, Missing, SkippedCount.
+    param([object[]]$Instances = @(), [string[]]$ScopeIds = @())
+    $all = @($Instances | Where-Object { $_ -and $_.DBInstanceIdentifier })
+    $wanted = @{}
+    foreach ($s in @($ScopeIds | Where-Object { $_ })) { $wanted["$s".ToLowerInvariant()] = [string]$s }
+    $matched = [System.Collections.Generic.List[object]]::new()
+    $foundKeys = @{}
+    foreach ($i in $all) {
+        $k = ([string]$i.DBInstanceIdentifier).ToLowerInvariant()
+        if ($wanted.ContainsKey($k)) {
+            $matched.Add($i)
+            $foundKeys[$k] = $true
+        }
+    }
+    $missing = @($ScopeIds | Where-Object { $_ -and -not $foundKeys.ContainsKey("$_".ToLowerInvariant()) })
+    return [PSCustomObject]@{
+        Matched      = $matched.ToArray()
+        Missing      = $missing
+        SkippedCount = ($all.Count - $matched.Count)
+    }
+}
+
+function global:Edit-PatchingScopeFile {
+    # Opens clients\scope_<profile>_<ENV>.txt in an editor (creates folder + template if missing) and reports count.
+    param([string]$ProfileName, [string]$EnvName, [string]$ClientsDir = '')
+    $path = Get-PatchingScopeFilePath -ProfileName $ProfileName -EnvName $EnvName -ClientsDir $ClientsDir
+    $dir = Split-Path -Parent $path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        $tpl = @(
+            "# BG Patching Analysis scope for profile '$ProfileName' ($EnvName)"
+            "# One RDS DBInstanceIdentifier per line. Blank lines and lines starting with # are ignored."
+            "# Delete all machine names (or remove this file) to include all instances from AWS again."
+            ""
+        ) -join [Environment]::NewLine
+        Write-AtomicTextFile -Path $path -Text $tpl
+    }
+    $editor = if ($global:IsWindowsOS) { 'notepad.exe' } else { @($env:VISUAL, $env:EDITOR, 'nano', 'vi') | Where-Object { $_ } | Select-Object -First 1 }
+    Write-Host "Opening scope file: $path" -ForegroundColor Cyan
+    try {
+        Start-Process -FilePath $editor -ArgumentList "`"$path`"" -Wait -NoNewWindow:(-not $global:IsWindowsOS)
+        Read-Host 'Press Enter when the file is saved and the editor is closed' | Out-Null
+    } catch {
+        Write-Host "Could not open editor ($($_.Exception.Message)). Edit the file manually: $path" -ForegroundColor Yellow
+        Read-Host 'Press Enter to continue...' | Out-Null
+    }
+    $list = Read-PatchingScopeList -Path $path
+    $cnt = if ($list) { $list.Count } else { 0 }
+    Write-Host "Scope '$EnvName' now has $cnt instance(s) ($path)." -ForegroundColor $(if ($cnt -gt 0) { 'Green' } else { 'Yellow' })
+}
+
 function Show-PatchingAnalysis {
     $session = Get-ProfileSSOSession -ProfileName $global:AWSProfile
     if (-not (Test-ClientMatch -Configured $Global:Config.PatchingClient -Session $session)) {
@@ -561,34 +661,89 @@ function Show-PatchingAnalysis {
         Read-Host "Press Enter to menu..." | Out-Null
         return
     }
-    # Environment split (PROD / NONPROD...) by instance name, patterns from PatchingEnvPatterns in the settings file.
+    $prof = [string]$global:AWSProfile
+    # Environment split (PROD / NONPROD...) from PatchingEnvPatterns and/or clients\scope_<profile>_<ENV>.txt files.
     $patterns = $Global:Config.PatchingEnvPatterns
     $envName = 'ALL'
     $splitMode = $false
+    $envKeys = [System.Collections.Generic.List[string]]::new()
     if ($patterns -is [System.Collections.IDictionary] -and $patterns.Count) {
-        $envKeys = @($patterns.Keys)
-        $opts = [System.Collections.Generic.List[string]]::new()
-        foreach ($ek in $envKeys) { $opts.Add([string]$ek) }
-        if ($envKeys.Count -gt 1) { $opts.Add("Separate report per environment ($($envKeys -join ' + '))") }
-        $opts.Add('ALL (whole profile)')
-        $opts.Add('Back')
-        $r = Resolve-MenuResult -Result (Show-Menu -Title 'BG patching analysis: environment' -Options $opts.ToArray()) -Count $opts.Count -ExcludeLast 1
-        if ($r.Action -ne 'Selected') { return }
-        if ($r.Index -lt $envKeys.Count) { $envName = [string]$envKeys[$r.Index] }
-        elseif ($envKeys.Count -gt 1 -and $r.Index -eq $envKeys.Count) { $envName = 'SPLIT'; $splitMode = $true }
+        foreach ($ek in @($patterns.Keys)) { $envKeys.Add([string]$ek) }
+    }
+    foreach ($defEnv in @('PROD', 'NONPROD')) {
+        if ($envKeys -notcontains $defEnv -and (Read-PatchingScopeList -Path (Get-PatchingScopeFilePath -ProfileName $prof -EnvName $defEnv))) {
+            $envKeys.Add($defEnv)
+        }
+    }
+    $scopeByEnv = @{}
+    if ($envKeys.Count -gt 0) {
+        while ($true) {
+            $scopeByEnv = @{}
+            $opts = [System.Collections.Generic.List[string]]::new()
+            foreach ($ek in $envKeys) {
+                $scList = Read-PatchingScopeList -Path (Get-PatchingScopeFilePath -ProfileName $prof -EnvName $ek)
+                $scopeByEnv[$ek] = $scList
+                $hint = if ($scList) { "  [scope: $($scList.Count) instance(s)]" } else { "" }
+                $opts.Add("$ek$hint")
+            }
+            if ($envKeys.Count -gt 1) { $opts.Add("Separate report per environment ($($envKeys -join ' + '))") }
+            $opts.Add('ALL (whole profile, ignore scope)')
+            $opts.Add("Manage scope files (clients\scope_$(Get-ExportSafeFileName -Name $prof)_*.txt)")
+            $opts.Add('Back')
+            $r = Resolve-MenuResult -Result (Show-Menu -Title 'BG patching analysis: environment' -Options $opts.ToArray()) -Count $opts.Count -ExcludeLast 1
+            if ($r.Action -ne 'Selected') { return }
+            $manageIdx = $opts.Count - 2
+            if ($r.Index -eq $manageIdx) {
+                $mOpts = @($envKeys | ForEach-Object { $p = Get-PatchingScopeFilePath -ProfileName $prof -EnvName $_; $c = if ($scopeByEnv[$_]) { "$($scopeByEnv[$_].Count) instance(s)" } else { 'not set' }; "$_ ($c) -> $(Split-Path -Leaf $p)" }) + @('Back')
+                $mr = Resolve-MenuResult -Result (Show-Menu -Title 'Select scope file to edit in Notepad' -Options $mOpts) -Count $mOpts.Count -ExcludeLast 1
+                if ($mr.Action -eq 'Selected') { Edit-PatchingScopeFile -ProfileName $prof -EnvName $envKeys[$mr.Index] }
+                continue
+            }
+            if ($r.Index -lt $envKeys.Count) { $envName = [string]$envKeys[$r.Index] }
+            elseif ($envKeys.Count -gt 1 -and $r.Index -eq $envKeys.Count) { $envName = 'SPLIT'; $splitMode = $true }
+            else { $envName = 'ALL' }
+            break
+        }
     }
 
     Show-Header
-    Write-Host "BG PATCHING ANALYSIS - profile $global:AWSProfile - $(if ($splitMode) { 'SEPARATE PER ENVIRONMENT' } else { $envName })" -ForegroundColor Yellow
+    Write-Host "BG PATCHING ANALYSIS - profile $prof - $(if ($splitMode) { 'SEPARATE PER ENVIRONMENT' } else { $envName })" -ForegroundColor Yellow
     try {
         $allInstances = @(Get-CachedRDSInstances -Force)
-        $instances = $allInstances
-        if (-not $splitMode -and $envName -ne 'ALL') {
-            $other = @($allInstances | Where-Object { -not (Get-PatchingEnvironment -Id $_.DBInstanceIdentifier -Patterns $patterns) })
-            if ($other.Count) { Write-Host "Matching no environment pattern (only in ALL): $(@($other.DBInstanceIdentifier) -join ', ')" -ForegroundColor Yellow }
-            $instances = @($allInstances | Where-Object { (Get-PatchingEnvironment -Id $_.DBInstanceIdentifier -Patterns $patterns) -eq $envName })
+        $targetEnvs = if ($splitMode) { @($envKeys.ToArray()) } else { @($envName) }
+        $scopedByEnv = @{}
+        $missingByEnv = @{}
+        $validatorInstances = [System.Collections.Generic.List[object]]::new()
+        $seenVal = @{}
+        foreach ($ce in $targetEnvs) {
+            if ($ce -eq 'ALL') {
+                $scopedByEnv[$ce] = $allInstances
+                $missingByEnv[$ce] = @()
+            } elseif ($scopeByEnv.ContainsKey($ce) -and $scopeByEnv[$ce]) {
+                $sc = Get-PatchingScopedInstances -Instances $allInstances -ScopeIds $scopeByEnv[$ce]
+                $scopedByEnv[$ce] = @($sc.Matched)
+                $missingByEnv[$ce] = @($sc.Missing)
+                $scPath = Split-Path -Leaf (Get-PatchingScopeFilePath -ProfileName $prof -EnvName $ce)
+                Write-Host "Scope [$ce] ($scPath): $(@($sc.Matched).Count) of $($allInstances.Count) AWS instance(s) in scope ($($sc.SkippedCount) out of scope skipped)" -ForegroundColor Cyan
+                if (@($sc.Missing).Count -gt 0) {
+                    Write-Host "Scope warning [$ce]: $(@($sc.Missing).Count) machine(s) in scope file not found in AWS: $($sc.Missing -join ', ')" -ForegroundColor Yellow
+                }
+            } else {
+                if (-not $splitMode) {
+                    $other = @($allInstances | Where-Object { -not (Get-PatchingEnvironment -Id $_.DBInstanceIdentifier -Patterns $patterns) })
+                    if ($other.Count) { Write-Host "Matching no environment pattern (only in ALL): $(@($other.DBInstanceIdentifier) -join ', ')" -ForegroundColor Yellow }
+                }
+                $scopedByEnv[$ce] = @($allInstances | Where-Object { (Get-PatchingEnvironment -Id $_.DBInstanceIdentifier -Patterns $patterns) -eq $ce })
+                $missingByEnv[$ce] = @()
+            }
+            foreach ($ci in @($scopedByEnv[$ce])) {
+                if ($ci -and $ci.DBInstanceIdentifier -and -not $seenVal.ContainsKey([string]$ci.DBInstanceIdentifier)) {
+                    $seenVal[[string]$ci.DBInstanceIdentifier] = $true
+                    $validatorInstances.Add($ci)
+                }
+            }
         }
-        if ($instances.Count -eq 0) {
+        if ($validatorInstances.Count -eq 0) {
             Write-Host "No instances found." -ForegroundColor Yellow
             Read-Host "Press Enter to menu..." | Out-Null
             return
@@ -604,13 +759,13 @@ function Show-PatchingAnalysis {
 
     # green instances of unfinished deployments are not in the report - leave them out of the text check too
     $greens = (Get-PatchingBlueGreenMembers -Deployments @($deployments)).Greens
-    $request = Read-PatchingRequest -Instances @($instances | Where-Object { -not $greens.ContainsKey([string]$_.DBInstanceIdentifier) -and [string]$_.DBInstanceIdentifier -notmatch '-old\d+$' }) -ProfileName ([string]$global:AWSProfile) -SelectedEnv $envName
+    $request = Read-PatchingRequest -Instances @($validatorInstances.ToArray() | Where-Object { -not $greens.ContainsKey([string]$_.DBInstanceIdentifier) -and [string]$_.DBInstanceIdentifier -notmatch '-old\d+$' }) -ProfileName $prof -SelectedEnv $envName
     if ($null -eq $request) { return }
     $map = if ($Global:Config.SnagviewMap -is [hashtable]) { $Global:Config.SnagviewMap } else { @{} }
-    $targetEnvs = if ($splitMode) { @($patterns.Keys) } else { @($envName) }
     foreach ($curEnv in $targetEnvs) {
-        $curInstances = if ($curEnv -eq 'ALL') { $instances } else { @($allInstances | Where-Object { (Get-PatchingEnvironment -Id $_.DBInstanceIdentifier -Patterns $patterns) -eq $curEnv }) }
-        if ($curInstances.Count -eq 0) {
+        $curInstances = @($scopedByEnv[$curEnv])
+        $curMissing = @($missingByEnv[$curEnv])
+        if ($curInstances.Count -eq 0 -and $curMissing.Count -eq 0) {
             Write-Host ""
             Write-Host "[$curEnv] No instances match this environment - skipped." -ForegroundColor Yellow
             continue
@@ -622,9 +777,10 @@ function Show-PatchingAnalysis {
             Write-Host "  REPORT: $curEnv ($($curInstances.Count) instance(s))" -ForegroundColor Cyan
             Write-Host "==================================================" -ForegroundColor Cyan
         }
-        $effWin = Get-PatchingWindow -Request $request -EnvName $(if ($curEnv -eq 'ALL') { '' } else { $curEnv }) -ProfileName ([string]$global:AWSProfile)
+        $effWin = Get-PatchingWindow -Request $request -EnvName $(if ($curEnv -eq 'ALL') { '' } else { $curEnv }) -ProfileName $prof
         if ($effWin) { Write-Host "Maintenance Window ($curEnv): $effWin" -ForegroundColor DarkGray }
-        $rows = @(Get-PatchingAnalysisRows -Instances $curInstances -Pending $pending -Request $request -SnagviewMap $map -PreviousIds (Get-PatchingPreviousIds -ReportName $reportName) -Deployments @($deployments) -EnvPatterns $patterns -ProfileName ([string]$global:AWSProfile))
+        $forceRowEnv = if ($curEnv -ne 'ALL' -and $scopeByEnv.ContainsKey($curEnv) -and $scopeByEnv[$curEnv]) { $curEnv } else { '' }
+        $rows = @(Get-PatchingAnalysisRows -Instances $curInstances -Pending $pending -Request $request -SnagviewMap $map -PreviousIds (Get-PatchingPreviousIds -ReportName $reportName) -Deployments @($deployments) -EnvPatterns $patterns -ProfileName $prof -ForceEnv $forceRowEnv -MissingScopeIds $curMissing)
 
         Write-Host ""
         Write-Host ("  {0,-24} {1,-12} {2,-14} {3,-16} {4,-3} {5,-3} {6,-36} {7,-8} {8}" -f 'Instance ID', 'Engine', 'Current', 'Upgrade', 'OS', 'Sto', 'Blue Green needed', 'List', 'Snagview / Comments')
