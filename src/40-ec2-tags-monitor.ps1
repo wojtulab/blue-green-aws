@@ -585,6 +585,7 @@ function global:New-MonitorState {
         Page           = 0
         TotalPages     = 1
         PageSize       = 10
+        Refreshing     = $false
     }
 }
 
@@ -683,7 +684,7 @@ function global:Get-MonitorFrame {
 
     $rows = 0
     if ($totalItems -eq 0) {
-        $msg = if ($State.Filter.Length -gt 0) { "  No instances matching filter." } else { "  No instances found." }
+        $msg = if ($State.Filter.Length -gt 0) { "  No instances matching filter." } elseif ($State.PSObject.Properties['Refreshing'] -and $State.Refreshing -and $null -eq $State.DataTime) { "  Loading instances from AWS..." } else { "  No instances found." }
         [void]$sb.AppendLine((Pad-Line (Get-AnsiString $msg -Color Yellow) $Width))
         $rows = 1
     } else {
@@ -715,6 +716,7 @@ function global:Get-MonitorFrame {
     $filterDisplay = if ($State.Filter.Length -gt 0) { "  Filter: $($State.Filter)_" } else { "  Type to filter by name" }
     $status = @()
     if ($State.DataTime) { $status += "data $($State.DataTime.ToString('HH:mm:ss'))" }
+    if ($State.PSObject.Properties['Refreshing'] -and $State.Refreshing) { $status += "refreshing..." }
     if ($State.RefreshError) { $status += "LAST $($State.RefreshError.ToUpper())" }
     if ($showCW -and $State.MetricsError) { $status += "metrics unavailable" }
     $statusText = if ($status.Count -gt 0) { " | " + ($status -join ' | ') + " (auto-refresh $($script:MonitorRefreshSeconds)s)" } else { "" }

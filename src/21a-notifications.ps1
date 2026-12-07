@@ -47,6 +47,7 @@
                 if ($prevError -ne [string]$x.Error) { Write-Log "[TRACKER] Status check failed for $label : $($x.Error)" -NoConsole }
                 continue
             }
+            $isUpgrade = ($item.PSObject.Properties['Kind'] -and [string]$item.Kind -eq 'ENGINE_UPGRADE')
             if (ConvertTo-BGTrackerBool $x.NotFound) {
                 if (ConvertTo-BGTrackerBool $x.Ambiguous) {
                     $e = "Not found with profile '$($x.Profile)' in the current region; this entry has no recorded region, so it is not marked as deleted."
@@ -59,30 +60,81 @@
                 Set-BGTrackerProperty $item 'Notified' $true
                 Set-BGTrackerProperty $item 'CompletedAt' $now
                 Set-BGTrackerProperty $item 'LastError' $null
+                Set-BGTrackerProperty $item 'LastDetail' $null
                 $sum.Deleted++
-                Write-Log "[TRACKER] Deployment $label no longer exists - marked DELETED." -NoConsole
+                if ($isUpgrade) {
+                    Write-Log "[TRACKER] Engine upgrade target $label no longer exists - marked DELETED." -NoConsole
+                } else {
+                    Write-Log "[TRACKER] Deployment $label no longer exists - marked DELETED." -NoConsole
+                }
                 continue
             }
 
             Set-BGTrackerProperty $item 'LastError' $null
+            $detailText = if ($x.PSObject.Properties['Detail'] -and $x.Detail) { [string]$x.Detail } else { $null }
+            Set-BGTrackerProperty $item 'LastDetail' $detailText
             if ($x.Region -and -not ($item.PSObject.Properties['Region'] -and $item.Region)) { Set-BGTrackerProperty $item 'Region' ([string]$x.Region) }
             $st = [string]$x.Status
-            if ($st) { Set-BGTrackerProperty $item 'Status' $st }
-            if ($st -in $script:BGTrackerSuccessStatuses) {
-                Set-BGTrackerProperty $item 'Notified' $true
-                Set-BGTrackerProperty $item 'CompletedAt' $now
-                $sum.Completed++
-                $msg = "Deployment $label is $st and ready for switchover."
-                if ($st -eq 'SWITCHOVER_COMPLETED') { $msg = "Deployment $label switchover completed." }
-                Write-Log "[NOTIFICATION] $msg" -NoConsole
-                $toNotify += [PSCustomObject]@{ BgId = [string]$item.BgId; Title = 'RDS Blue/Green ready'; Message = $msg; Status = $st }
-            } elseif ($st -in $script:BGTrackerErrorStatuses) {
-                Set-BGTrackerProperty $item 'Notified' $true
-                Set-BGTrackerProperty $item 'CompletedAt' $now
-                $sum.Failed++
-                $msg = "Deployment $label failed: $st"
-                Write-Log "[NOTIFICATION] $msg" -NoConsole
-                $toNotify += [PSCustomObject]@{ BgId = [string]$item.BgId; Title = 'RDS Blue/Green error'; Message = $msg; Status = $st }
+            if ($isUpgrade) {
+                $failDetail = if ($detailText) { $detailText } else { $st }
+                if ($st -eq 'AVAILABLE_OLD_VERSION') {
+                    $stale = 1 + (ConvertTo-BGTrackerInt $(if ($item.PSObject.Properties['StaleChecks']) { $item.StaleChecks } else { 0 }) 0)
+                    $seenActive = ($item.PSObject.Properties['SeenActive'] -and (ConvertTo-BGTrackerBool $item.SeenActive))
+                    Set-BGTrackerProperty $item 'StaleChecks' $stale
+                    if (($seenActive -and $stale -ge 2) -or ($stale -ge 3)) {
+                        $st = 'FAILED'
+                        $failDetail = "$failDetail. Check AWS RDS Events."
+                    } else {
+                        $st = 'PENDING_UPGRADE'
+                    }
+                } else {
+                    Set-BGTrackerProperty $item 'StaleChecks' 0
+                    if ($st -in @('UPGRADING', 'MODIFYING', 'REBOOTING', 'BACKING-UP', 'MIGRATING', 'CONFIGURING-ENHANCED-MONITORING', 'CONFIGURING-IAM-DATABASE-AUTH', 'CONFIGURING-LOG-EXPORTS')) {
+                        Set-BGTrackerProperty $item 'SeenActive' $true
+                    }
+                }
+                if ($st) { Set-BGTrackerProperty $item 'Status' $st }
+                if ($st -in $script:BGTrackerSuccessStatuses) {
+                    Set-BGTrackerProperty $item 'Notified' $true
+                    Set-BGTrackerProperty $item 'CompletedAt' $now
+                    Set-BGTrackerProperty $item 'LastDetail' $null
+                    $sum.Completed++
+                    $resLabel = if ($item.PSObject.Properties['ResourceType'] -and [string]$item.ResourceType -eq 'cluster') { 'Cluster' } else { 'Instance' }
+                    $verPart = if ($item.PSObject.Properties['FromVersion'] -and $item.FromVersion) { " ($($item.FromVersion) -> $($item.TargetVersion))" } elseif ($item.TargetVersion) { " to $($item.TargetVersion)" } else { '' }
+                    $wasStopped = ($item.PSObject.Properties['WasStopped'] -and (ConvertTo-BGTrackerBool $item.WasStopped))
+                    $stopHint = if ($wasStopped) { ' Previously STOPPED - confirm stop in menu.' } else { '' }
+                    if ($wasStopped -and [string]$item.Profile -eq [string]$global:AWSProfile) {
+                        $global:BGUpgradeStopPromptPending = $true
+                    }
+                    $msg = "$resLabel '$($item.SourceDB)' engine upgrade completed$verPart and is available.$stopHint"
+                    Write-Log "[NOTIFICATION] $msg" -NoConsole
+                    $toNotify += [PSCustomObject]@{ BgId = [string]$item.BgId; Title = 'RDS Engine Upgrade Completed'; Message = $msg; Status = $st }
+                } elseif ($st -in $script:BGTrackerErrorStatuses) {
+                    Set-BGTrackerProperty $item 'Notified' $true
+                    Set-BGTrackerProperty $item 'CompletedAt' $now
+                    $sum.Failed++
+                    $msg = "Engine upgrade of '$($item.SourceDB)' failed: $failDetail"
+                    Write-Log "[NOTIFICATION] $msg" -NoConsole
+                    $toNotify += [PSCustomObject]@{ BgId = [string]$item.BgId; Title = 'RDS Engine Upgrade Failed'; Message = $msg; Status = $st }
+                }
+            } else {
+                if ($st) { Set-BGTrackerProperty $item 'Status' $st }
+                if ($st -in $script:BGTrackerSuccessStatuses) {
+                    Set-BGTrackerProperty $item 'Notified' $true
+                    Set-BGTrackerProperty $item 'CompletedAt' $now
+                    $sum.Completed++
+                    $msg = "Deployment $label is $st and ready for switchover."
+                    if ($st -eq 'SWITCHOVER_COMPLETED') { $msg = "Deployment $label switchover completed." }
+                    Write-Log "[NOTIFICATION] $msg" -NoConsole
+                    $toNotify += [PSCustomObject]@{ BgId = [string]$item.BgId; Title = 'RDS Blue/Green ready'; Message = $msg; Status = $st }
+                } elseif ($st -in $script:BGTrackerErrorStatuses) {
+                    Set-BGTrackerProperty $item 'Notified' $true
+                    Set-BGTrackerProperty $item 'CompletedAt' $now
+                    $sum.Failed++
+                    $msg = "Deployment $label failed: $st"
+                    Write-Log "[NOTIFICATION] $msg" -NoConsole
+                    $toNotify += [PSCustomObject]@{ BgId = [string]$item.BgId; Title = 'RDS Blue/Green error'; Message = $msg; Status = $st }
+                }
             }
         }
         if ($changed) {
@@ -179,6 +231,116 @@ function global:Reset-BGWatcherState {
     $script:BGWatcherBlindSince = $null
     $script:BGWatcherErrorStreak = 0
     $script:BGNotifiedIds = @{}
+    $script:BGStopDeferredIds = @{}
+    $global:BGUpgradeStopPromptPending = $false
+}
+
+function global:Get-PendingUpgradeStopItems {
+    # Returns completed ENGINE_UPGRADE tracker items that were STOPPED before upgrade and not yet answered.
+    param([string]$ProfileName = $global:AWSProfile)
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { return @() }
+    $r = Read-BGTrackerFile
+    if (-not $r.Ok) { return @() }
+    $out = @()
+    foreach ($it in @($r.Items)) {
+        if ($null -eq $it) { continue }
+        if (-not ($it.PSObject.Properties['Kind'] -and [string]$it.Kind -eq 'ENGINE_UPGRADE')) { continue }
+        if ([string]$it.Status -ne 'UPGRADE_COMPLETED') { continue }
+        if ([string]$it.Profile -ne $ProfileName) { continue }
+        if (-not ($it.PSObject.Properties['WasStopped'] -and (ConvertTo-BGTrackerBool $it.WasStopped))) { continue }
+        if ($it.PSObject.Properties['StopPrompted'] -and (ConvertTo-BGTrackerBool $it.StopPrompted)) { continue }
+        if ($script:BGStopDeferredIds -and $script:BGStopDeferredIds.ContainsKey([string]$it.BgId)) { continue }
+        $out += $it
+    }
+    return $out
+}
+
+function Set-TrackedUpgradeStopPrompted {
+    param([string]$BgId, [bool]$Prompted = $true)
+    if ([string]::IsNullOrWhiteSpace($BgId)) { return }
+    if (-not (Enter-BGTrackerLock -TimeoutMs 5000)) { return }
+    try {
+        $r = Read-BGTrackerFile
+        if (-not $r.Ok) { return }
+        $list = @($r.Items)
+        $changed = $false
+        foreach ($it in $list) {
+            if ($null -ne $it -and [string]$it.BgId -eq $BgId) {
+                Set-BGTrackerProperty $it 'StopPrompted' $Prompted
+                $changed = $true
+                break
+            }
+        }
+        if ($changed) { Write-BGTrackerFile -Items $list }
+    } catch {
+        Write-Log "Could not update StopPrompted for '$BgId': $_" -NoConsole
+    } finally {
+        Exit-BGTrackerLock
+    }
+}
+
+function global:Invoke-PendingUpgradeStopPrompts {
+    <#
+    .DESCRIPTION
+    Prompts to stop any RDS instance/cluster that was STOPPED before an engine upgrade and has now
+    completed upgrading on the current AWS profile. Marks StopPrompted once answered.
+    #>
+    $global:BGUpgradeStopPromptPending = $false
+    $pending = @(Get-PendingUpgradeStopItems -ProfileName $global:AWSProfile)
+    if ($pending.Count -eq 0) { return }
+    if (-not $script:BGStopDeferredIds) { $script:BGStopDeferredIds = @{} }
+    if (-not (Assert-WritableProfile 'Stop upgraded instance')) {
+        foreach ($p in $pending) { $script:BGStopDeferredIds[[string]$p.BgId] = $true }
+        return
+    }
+
+    foreach ($item in $pending) {
+        $isCluster = ($item.PSObject.Properties['ResourceType'] -and [string]$item.ResourceType -eq 'cluster')
+        $resLabel = if ($isCluster) { 'Cluster' } else { 'Instance' }
+        $srcId = [string]$item.SourceDB
+        $verPart = if ($item.PSObject.Properties['FromVersion'] -and $item.FromVersion) { "$($item.FromVersion) -> $($item.TargetVersion)" } else { [string]$item.TargetVersion }
+
+        Show-Header
+        Write-Host "=== ENGINE UPGRADE COMPLETED (PREVIOUSLY STOPPED) ===" -ForegroundColor Cyan
+        Write-Host "$resLabel '$srcId' ($verPart) has finished upgrading and is now 'available'." -ForegroundColor Green
+        Write-Host "This $($resLabel.ToLowerInvariant()) was STOPPED before the upgrade started." -ForegroundColor Yellow
+        Write-Host "NOTE: AWS automatically STARTS a stopped instance/cluster again after 7 days." -ForegroundColor DarkGray
+        Write-Host ""
+        $ans = "$(Read-Host "Stop $resLabel '$srcId' now? [Y/n]")".Trim()
+        if ($ans -match '^(?i)(n|no)$') {
+            Set-TrackedUpgradeStopPrompted -BgId ([string]$item.BgId) -Prompted $true
+            Write-Host "Leaving '$srcId' running." -ForegroundColor Gray
+            Read-Host "Press Enter to continue..." | Out-Null
+            continue
+        }
+
+        $stopArgs = if ($isCluster) {
+            @('rds', 'stop-db-cluster', '--db-cluster-identifier', $srcId, '--profile', $global:AWSProfile)
+        } else {
+            @('rds', 'stop-db-instance', '--db-instance-identifier', $srcId, '--profile', $global:AWSProfile)
+        }
+        if ($item.PSObject.Properties['Region'] -and $item.Region) { $stopArgs += @('--region', [string]$item.Region) }
+        try {
+            Write-Host "Stopping $resLabel '$srcId'..." -ForegroundColor Yellow
+            Invoke-AWS-WithRetry -Arguments $stopArgs | Out-Null
+            Clear-InstanceCache
+            if ($global:DryRun) {
+                Write-Host "[DRY-RUN] Stop was not executed." -ForegroundColor Magenta
+            } else {
+                Write-Host "Stop initiated for '$srcId'." -ForegroundColor Green
+            }
+            Set-TrackedUpgradeStopPrompted -BgId ([string]$item.BgId) -Prompted $true
+        } catch {
+            Write-Host "Failed to stop '$srcId' ($((Get-AwsErrorKind $_))): $($_.Exception.Message)" -ForegroundColor Red
+            $keep = "$(Read-Host "Remind again later to stop '$srcId'? [Y/n]")".Trim()
+            if ($keep -match '^(?i)(n|no)$') {
+                Set-TrackedUpgradeStopPrompted -BgId ([string]$item.BgId) -Prompted $true
+            } else {
+                $script:BGStopDeferredIds[[string]$item.BgId] = $true
+            }
+        }
+        Read-Host "Press Enter to continue..." | Out-Null
+    }
 }
 
 function global:Check-TrackedBGDeployments {
@@ -427,8 +589,8 @@ function global:Show-TrackedDeployments-View {
         try { Cleanup-TrackedBGDeployments -Quiet } catch { Write-RdsIgnored $_ }
         $tracked = @(Get-TrackedBGDeployments)
         Show-Header
-        Write-Host "=== MY TRACKED BLUE/GREEN DEPLOYMENTS ===" -ForegroundColor Cyan
-        Write-Host "(Only deployments created or selected by you are tracked)`n" -ForegroundColor DarkGray
+        Write-Host "=== MY TRACKED DEPLOYMENTS & UPGRADES ===" -ForegroundColor Cyan
+        Write-Host "(Blue/Green deployments and engine upgrades started or selected by you)`n" -ForegroundColor DarkGray
         if ($script:BGTrackerCorruptNotice) {
             Write-Host "WARNING: $($script:BGTrackerCorruptNotice)`n" -ForegroundColor Yellow
             $script:BGTrackerCorruptNotice = $null
@@ -440,8 +602,8 @@ function global:Show-TrackedDeployments-View {
         }
 
         if ($tracked.Count -eq 0) {
-            Write-Host "No tracked deployments found." -ForegroundColor Yellow
-            Write-Host "When you create or attach a Blue/Green Deployment, it will appear here." -ForegroundColor DarkGray
+            Write-Host "No tracked deployments or engine upgrades found." -ForegroundColor Yellow
+            Write-Host "When you create/attach a Blue/Green Deployment or start an Engine Upgrade, it will appear here." -ForegroundColor DarkGray
             Write-Host "`n[A] Attach / Track existing AWS deployments | [Enter] Back" -ForegroundColor Cyan
             $k = Read-Host
             if ($k -match '^[aA]') { Add-ExistingBGDeployments-Interactive; continue }
@@ -455,8 +617,15 @@ function global:Show-TrackedDeployments-View {
             $stColor = switch ($status) {
                 "AVAILABLE" { "Green" }
                 "SWITCHOVER_COMPLETED" { "Green" }
+                "UPGRADE_COMPLETED" { "Green" }
                 "PROVISIONING" { "Yellow" }
                 "SWITCHOVER_IN_PROGRESS" { "Yellow" }
+                "UPGRADING" { "Yellow" }
+                "MODIFYING" { "Yellow" }
+                "REBOOTING" { "Yellow" }
+                "BACKING-UP" { "Yellow" }
+                "PENDING_UPGRADE" { "Yellow" }
+                "MIGRATING" { "Yellow" }
                 "DELETING" { "DarkGray" }
                 "DELETED" { "DarkGray" }
                 default { "Red" }
@@ -473,10 +642,18 @@ function global:Show-TrackedDeployments-View {
             $notifPart = Get-AnsiString $notifStr -Color $notifColor
             Write-Host "$line1$statusPart$datePart$notifPart"
 
-            $info = "  ID: $($d.BgId) | Target: $($d.TargetVersion) | Profile: $($d.Profile)"
+            $verStr = if ($d.PSObject.Properties['FromVersion'] -and $d.FromVersion) { "Version: $($d.FromVersion) -> $($d.TargetVersion)" } else { "Target: $($d.TargetVersion)" }
+            $info = "  ID: $($d.BgId) | $verStr | Profile: $($d.Profile)"
+            if ($d.PSObject.Properties['WasStopped'] -and (ConvertTo-BGTrackerBool $d.WasStopped)) {
+                $stopTag = if ($d.PSObject.Properties['StopPrompted'] -and (ConvertTo-BGTrackerBool $d.StopPrompted)) { 'Was STOPPED (handled)' } else { 'Was STOPPED (will ask to stop)' }
+                $info += " | $stopTag"
+            }
             if ($d.PSObject.Properties['Region'] -and $d.Region) { $info += " | Region: $($d.Region)" }
             if ($d.PSObject.Properties['LastChecked'] -and $d.LastChecked) { $info += " | Checked: $(Format-BGTrackerDate $d.LastChecked)" }
             Write-Host $info -ForegroundColor DarkGray
+            if ($d.PSObject.Properties['LastDetail'] -and $d.LastDetail -and -not $isNotified) {
+                Write-Host "  Detail: $($d.LastDetail)" -ForegroundColor DarkGray
+            }
             if ($d.PSObject.Properties['LastError'] -and $d.LastError -and -not $isNotified) {
                 Write-Host "  Last check error: $($d.LastError)" -ForegroundColor DarkYellow
             }
@@ -491,6 +668,7 @@ function global:Show-TrackedDeployments-View {
             $sum = Check-TrackedBGDeployments -PassThru
             if ($sum) {
                 $notice = @("Last refresh: checked $($sum.Checked), $($sum.Completed) ready, $($sum.Failed) failed, $($sum.Deleted) deleted, $($sum.ErrorCount) error(s).")
+                Invoke-PendingUpgradeStopPrompts
             }
         } elseif ($key -match '^[aA]') {
             Add-ExistingBGDeployments-Interactive

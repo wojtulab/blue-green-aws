@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "58af27380947ababf383fccbe0f91506562256b16aff6f7ff3094fc706004788"
+      "sha256": "e399d7774367a5b9766e7efc684bea15ea5ce4a16019956608b7372b4fd6c594"
     },
     {
       "name": "10-core-base.ps1",
@@ -18,7 +18,7 @@
     },
     {
       "name": "20-ui.ps1",
-      "sha256": "c5155eb75bebfbe90c2b6fe64d7369ab6171e04c9454e871abede504037aafa6"
+      "sha256": "be652940a79d9e4aa6511f57ce3dc27ded172aa09ec279e7c4408e35e5f827e9"
     },
     {
       "name": "20a-ui.ps1",
@@ -26,11 +26,11 @@
     },
     {
       "name": "21-notifications.ps1",
-      "sha256": "7e551435ef759d36302219095d540d90e311686d88d5187a7bfad6b0b7dadf90"
+      "sha256": "5fdbe45a3c63a25097149e1443d05d07a697602d3aee32f29cb5fd0a1af62eb7"
     },
     {
       "name": "21a-notifications.ps1",
-      "sha256": "345807b5b24838c64bdf1e89a76fd8deb297449e54e6cea14aa444cc6460001b"
+      "sha256": "20569630d03ce89c07553370f9c4337191fcc9bd11d82a933f21c52553c04ffe"
     },
     {
       "name": "30-session.ps1",
@@ -54,11 +54,11 @@
     },
     {
       "name": "40-ec2-tags-monitor.ps1",
-      "sha256": "250df9cc8f280b11e566e1cadafeef67bb6f1547be2d9cd37949956017502b3d"
+      "sha256": "88e421acca073c6514fc0fc2886266f310e8d7c0ab08c046d20a460e8953d254"
     },
     {
       "name": "40a-ec2-tags-monitor.ps1",
-      "sha256": "83d7db5d736eb7507c0ddb145df1863936715fc23278ab40c78ac668f20a7066"
+      "sha256": "296536e9ab4e23a392d39e7b3c07504a6b304a42b12644fb9ad6be3fea382422"
     },
     {
       "name": "41-reports.ps1",
@@ -86,7 +86,7 @@
     },
     {
       "name": "42a-instances-ops.ps1",
-      "sha256": "c6ade8b46c4925f8eea6a5395bf4115579bb090c5b52cc57cbc24eaf3591b51d"
+      "sha256": "304e0f5e57880b151a4ce590091ddacd69df44ebe18aa8b33d157f50cc73407d"
     },
     {
       "name": "43-snapshots.ps1",
@@ -138,7 +138,7 @@
     },
     {
       "name": "90-app.ps1",
-      "sha256": "c1db9031332bcc0600ba277e184779df0357868c176740b0c73cf261da224d28"
+      "sha256": "4badc7fcec09a3a8a436a768938a62344945877153caad8040f5b30539dd7c81"
     },
     {
       "name": "90a-programs.ps1",

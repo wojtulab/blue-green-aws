@@ -115,8 +115,11 @@ function Show-RDS-Menu {
     while ($true) {
         if ($global:RestartSessionSelection) { return }
         try { Invoke-BGWatcherTick } catch { Write-RdsIgnored $_ }
+        try { Invoke-PendingUpgradeStopPrompts } catch { Write-RdsIgnored $_ }
 
-        $r = Invoke-ShellEntryMenu -Title "RDS Management" -Entries (Get-RdsMenuEntries)
+        $global:InTopLevelMenu = $true
+        try { $r = Invoke-ShellEntryMenu -Title "RDS Management" -Entries (Get-RdsMenuEntries) }
+        finally { $global:InTopLevelMenu = $false }
         if ($global:RestartSessionSelection -or $r -in @('Restart', 'Back', 'Quit')) { return }
     }
 }
@@ -284,8 +287,11 @@ function Show-MainMenu {
     while ($true) {
         if ($global:RestartSessionSelection) { return 'Restart' }
         try { Invoke-BGWatcherTick } catch { Write-RdsIgnored $_ }
+        try { Invoke-PendingUpgradeStopPrompts } catch { Write-RdsIgnored $_ }
 
-        $r = Invoke-ShellEntryMenu -Title "Main Menu" -Entries (Get-MainMenuEntries)
+        $global:InTopLevelMenu = $true
+        try { $r = Invoke-ShellEntryMenu -Title "Main Menu" -Entries (Get-MainMenuEntries) }
+        finally { $global:InTopLevelMenu = $false }
         if ($global:RestartSessionSelection -or $r -eq 'Restart') { return 'Restart' }
         if ($r -eq 'Quit') { return 'Quit' }
         if ($r -eq 'Back') {

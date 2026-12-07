@@ -46,16 +46,27 @@ function global:Get-Header-Lines {
         try {
             $cfgStamp = if ($global:NotificationConfigPath -and (Test-Path -LiteralPath $global:NotificationConfigPath)) { (Get-Item -LiteralPath $global:NotificationConfigPath).LastWriteTimeUtc.Ticks } else { -1 }
             $trkStamp = if ($global:TrackedDeploymentsPath -and (Test-Path -LiteralPath $global:TrackedDeploymentsPath)) { (Get-Item -LiteralPath $global:TrackedDeploymentsPath).LastWriteTimeUtc.Ticks } else { -1 }
-            $cacheKey = "$($global:NotificationConfigPath)|$cfgStamp|$($global:TrackedDeploymentsPath)|$trkStamp"
+            $cacheKey = "$($global:NotificationConfigPath)|$cfgStamp|$($global:TrackedDeploymentsPath)|$trkStamp|$($global:AWSProfile)"
             if (-not $script:HeaderNotifyCache -or $script:HeaderNotifyCache.Key -ne $cacheKey) {
                 $cfgN = Get-BGNotificationConfig
-                $nActive = @(@(Get-TrackedBGDeployments) | Where-Object { -not (ConvertTo-BGTrackerBool $_.Notified) }).Count
+                $allTracked = @(Get-TrackedBGDeployments)
+                $nActive = @($allTracked | Where-Object { -not (ConvertTo-BGTrackerBool $_.Notified) }).Count
+                $nStopPending = @($allTracked | Where-Object {
+                    $_ -and $_.PSObject.Properties['Kind'] -and [string]$_.Kind -eq 'ENGINE_UPGRADE' -and
+                    [string]$_.Status -eq 'UPGRADE_COMPLETED' -and
+                    [string]$_.Profile -eq [string]$global:AWSProfile -and
+                    $_.PSObject.Properties['WasStopped'] -and (ConvertTo-BGTrackerBool $_.WasStopped) -and
+                    -not ($_.PSObject.Properties['StopPrompted'] -and (ConvertTo-BGTrackerBool $_.StopPrompted))
+                }).Count
                 $how = @(@($(if ($cfgN.EnableDesktopToast) { 'toast' }), $(if ($cfgN.EnableSound) { 'sound' })) | Where-Object { $_ }) -join '+'
                 if (-not $how) { $how = 'log only' }
-                $script:HeaderNotifyCache = @{ Key = $cacheKey; Active = $nActive; How = $how }
+                $script:HeaderNotifyCache = @{ Key = $cacheKey; Active = $nActive; StopPending = $nStopPending; How = $how }
             }
             if ($script:HeaderNotifyCache.Active -gt 0) {
                 $lines += Pad-Line (Get-AnsiString "   notify: $($script:HeaderNotifyCache.Active) tracked ($($script:HeaderNotifyCache.How))" -Color DarkGray) $Width
+            }
+            if ($script:HeaderNotifyCache.StopPending -gt 0) {
+                $lines += Pad-Line (Get-AnsiString "   STOP PENDING: $($script:HeaderNotifyCache.StopPending) upgraded DB(s) were STOPPED before - return to menu to stop" -Color Yellow) $Width
             }
         } catch { Write-RdsIgnored $_ }
     }
@@ -423,6 +434,10 @@ function global:Invoke-InteractiveViewportSelection {
             if (Receive-UpdateCheck) { $redraw = $true; break }
             # Background deployment watcher: non-blocking, interval-throttled (see 05-Notifications.ps1)
             try { Invoke-BGWatcherTick } catch { Write-RdsIgnored $_ }
+            if ($global:InTopLevelMenu -and $global:BGUpgradeStopPromptPending) {
+                try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
+                return (Get-MenuCode 'Refresh')
+            }
         }
         if ($redraw) { continue }
 

@@ -17,7 +17,7 @@ $script:BGWatcherJobTimeoutSeconds = 600
 $script:BGWatcherAbandonedJobs = New-Object System.Collections.Generic.List[object]
 $script:BGNotifySoundJobs = New-Object System.Collections.Generic.List[object]
 $script:BGNotifiedIds = @{}
-$script:BGTrackerSuccessStatuses = @('AVAILABLE', 'SWITCHOVER_COMPLETED')
+$script:BGTrackerSuccessStatuses = @('AVAILABLE', 'SWITCHOVER_COMPLETED', 'UPGRADE_COMPLETED')
 $script:BGTrackerErrorStatuses = @('INVALID_CONFIGURATION', 'SWITCHOVER_FAILED', 'FAILED')
 $script:BGTrackerIntervalChoices = @(30, 60, 120, 300)
 $script:BGToastAppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
@@ -350,6 +350,86 @@ function global:Add-TrackedBGDeployment {
     }
 }
 
+function global:Add-TrackedEngineUpgrade {
+    param(
+        [string]$ResourceId,
+        [ValidateSet('instance', 'cluster')][string]$ResourceType = 'instance',
+        [string]$FromVersion,
+        [string]$TargetVersion,
+        [Alias('Profile')][string]$ProfileName,
+        [string]$Region,
+        [switch]$WasStopped
+    )
+    if ([string]::IsNullOrWhiteSpace($ResourceId) -or [string]::IsNullOrWhiteSpace($TargetVersion)) { return }
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = $global:AWSProfile }
+    if ([string]::IsNullOrWhiteSpace($Region)) {
+        try { $Region = Get-EffectiveRegion } catch { $Region = $global:AWSRegion }
+    }
+    $resTag = if ($ResourceType -eq 'cluster') { 'cluster' } else { 'db' }
+    $labelName = if ($ResourceType -eq 'cluster') { "[Upgrade cluster] $ResourceId" } else { "[Upgrade] $ResourceId" }
+
+    if (-not (Enter-BGTrackerLock -TimeoutMs 5000)) {
+        Write-Log "Could not register engine upgrade for tracking: tracker file is locked by another window." -ForegroundColor Yellow
+        return
+    }
+    try {
+        $r = Read-BGTrackerFile
+        if (-not $r.Ok) {
+            Write-Log "Could not register engine upgrade for tracking: $($r.Error)" -ForegroundColor Yellow
+            return
+        }
+        $list = @($r.Items)
+        $existing = @($list | Where-Object {
+            $_ -and $_.PSObject.Properties['Kind'] -and [string]$_.Kind -eq 'ENGINE_UPGRADE' -and
+            -not (ConvertTo-BGTrackerBool $_.Notified) -and
+            [string]$_.SourceDB -eq $ResourceId -and
+            [string]$_.TargetVersion -eq $TargetVersion -and
+            [string]$_.Profile -eq $ProfileName -and
+            ($(if ($_.PSObject.Properties['ResourceType']) { [string]$_.ResourceType } else { 'instance' }) -eq $ResourceType)
+        })
+        if ($existing.Count -gt 0) { return $list }
+
+        $baseId = "upg:$resTag`:$ResourceId`:$TargetVersion`:$(Get-Date -Format 'yyyyMMddHHmmss')"
+        $bgId = $baseId
+        $suffix = 1
+        while (@($list | Where-Object { $_ -and [string]$_.BgId -eq $bgId }).Count -gt 0) {
+            $suffix++
+            $bgId = "$baseId-$suffix"
+        }
+
+        $newItem = [PSCustomObject]@{
+            BgId          = $bgId
+            Kind          = 'ENGINE_UPGRADE'
+            ResourceType  = $ResourceType
+            BgName        = $labelName
+            SourceDB      = $ResourceId
+            FromVersion   = $FromVersion
+            Profile       = $ProfileName
+            Region        = $Region
+            TargetVersion = $TargetVersion
+            CreatedAt     = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+            Status        = "UPGRADING"
+            Notified      = $false
+            WasStopped    = [bool]$WasStopped
+            StopPrompted  = $false
+            SeenActive    = $false
+            StaleChecks   = 0
+            CompletedAt   = $null
+            LastChecked   = $null
+            LastError     = $null
+            LastDetail    = $null
+        }
+        $list += $newItem
+        Write-BGTrackerFile -Items $list
+        Write-Log "Tracked engine upgrade registered: $labelName ($FromVersion -> $TargetVersion, $bgId)" -ForegroundColor DarkGray
+        return $list
+    } catch {
+        Write-Log "Could not register engine upgrade for tracking: $_" -ForegroundColor Yellow
+    } finally {
+        Exit-BGTrackerLock
+    }
+}
+
 # --- NOTIFICATION OUTPUT (sound + toast) ---
 
 function Get-BGNotificationSoundPattern {
@@ -624,19 +704,158 @@ function Get-BGWatcherJobScript {
         } catch { $null = $_ }
         foreach ($it in $items) {
             if ($null -eq $it) { continue }
+            $kind = if ($it.PSObject.Properties['Kind'] -and $it.Kind) { [string]$it.Kind } else { 'BG' }
             $res = [ordered]@{
-                BgId      = [string]$it.BgId
-                Status    = $null
-                NotFound  = $false
-                Error     = $null
-                Region    = $null
-                Profile   = [string]$it.Profile
-                Ambiguous = [bool]$it.Ambiguous
-                Detail    = $null
+                BgId              = [string]$it.BgId
+                Status            = $null
+                NotFound          = $false
+                Error             = $null
+                Region            = $null
+                Profile           = [string]$it.Profile
+                Ambiguous         = [bool]$it.Ambiguous
+                Detail            = $null
+                CurrentVersion    = $null
+                HasPendingUpgrade = $false
             }
             try {
                 if ([string]::IsNullOrWhiteSpace([string]$it.Profile)) {
-                    $res.Error = 'No AWS profile recorded for this deployment.'
+                    $res.Error = 'No AWS profile recorded for this tracked item.'
+                } elseif ($kind -eq 'ENGINE_UPGRADE') {
+                    $ra = @('--profile', [string]$it.Profile, '--output', 'json', '--no-cli-pager')
+                    if ($it.Region) { $ra += @('--region', [string]$it.Region) }
+                    $tgtVer = ([string]$it.TargetVersion).Trim()
+                    $srcId = [string]$it.SourceDB
+                    $resType = if ($it.PSObject.Properties['ResourceType'] -and [string]$it.ResourceType -eq 'cluster') { 'cluster' } else { 'instance' }
+                    $errStatusRx = '^(?i)(failed|incompatible-parameters|incompatible-option-group|incompatible-network|restore-error|storage-full|inaccessible-encryption-credentials|inaccessible-encryption-credentials-recoverable)$'
+
+                    if ($resType -eq 'cluster') {
+                        $raw = & aws rds describe-db-clusters --db-cluster-identifier $srcId @ra 2>&1
+                        $code = $LASTEXITCODE
+                        $out = New-Object System.Collections.Generic.List[string]
+                        $err = New-Object System.Collections.Generic.List[string]
+                        foreach ($l in @($raw)) {
+                            if ($null -eq $l) { continue }
+                            if ($l -is [System.Management.Automation.ErrorRecord]) { $err.Add("$l") } else { $out.Add([string]$l) }
+                        }
+                        if ($code -ne 0) {
+                            $txt = ((@($err) + @($out)) -join ' ').Trim()
+                            if ($txt -match 'DBClusterNotFound') { $res.NotFound = $true }
+                            else {
+                                if (-not $txt) { $txt = "AWS CLI exited with code $code" }
+                                if ($txt.Length -gt 400) { $txt = $txt.Substring(0, 400) }
+                                $res.Error = $txt
+                            }
+                        } else {
+                            $data = ConvertFrom-Json -InputObject ((@($out)) -join "`n")
+                            if ($null -eq $data -or -not $data.PSObject.Properties['DBClusters']) {
+                                $res.Error = 'Unexpected response from describe-db-clusters.'
+                            } else {
+                                $cls = @($data.DBClusters | Where-Object { $null -ne $_ })
+                                if ($cls.Count -eq 0) {
+                                    $res.NotFound = $true
+                                } else {
+                                    $cl = $cls[0]
+                                    if ([string]$cl.DBClusterArn -match '^arn:[^:]+:rds:([^:]+):') { $res.Region = $Matches[1] }
+                                    $curVer = ([string]$cl.EngineVersion).Trim()
+                                    $st = ([string]$cl.Status).Trim()
+                                    $pendVer = ''
+                                    if ($cl.PSObject.Properties['PendingModifiedValues'] -and $cl.PendingModifiedValues -and $cl.PendingModifiedValues.PSObject.Properties['EngineVersion'] -and $cl.PendingModifiedValues.EngineVersion) {
+                                        $pendVer = ([string]$cl.PendingModifiedValues.EngineVersion).Trim()
+                                    }
+                                    $res.CurrentVersion = $curVer
+                                    $res.HasPendingUpgrade = ($pendVer -ne '')
+                                    if (-not $st) {
+                                        $res.Error = 'DB cluster has no status in the response.'
+                                    } elseif ($st -match $errStatusRx) {
+                                        $res.Status = 'FAILED'
+                                        $res.Detail = "DB cluster status is '$st' (version: $curVer)"
+                                    } elseif ($curVer -eq $tgtVer -and $st -eq 'available') {
+                                        $o2 = & aws rds describe-db-instances --filters "Name=db-cluster-id,Values=$srcId" @ra 2>&1
+                                        if ($LASTEXITCODE -ne 0) {
+                                            $why = (@($o2) | ForEach-Object { "$_" }) -join ' '
+                                            if ($why.Length -gt 300) { $why = $why.Substring(0, 300) }
+                                            $res.Error = "Cluster is available on $tgtVer, but member check failed: $why"
+                                        } else {
+                                            $mData = ConvertFrom-Json -InputObject ((@($o2) | ForEach-Object { "$_" }) -join "`n")
+                                            $mStates = @($mData.DBInstances | Where-Object { $null -ne $_ } | ForEach-Object { "$($_.DBInstanceIdentifier): $($_.DBInstanceStatus)" })
+                                            $notReady = @($mStates | Where-Object { $_ -notmatch ': available$' })
+                                            if ($notReady.Count -gt 0) {
+                                                $res.Status = 'UPGRADING'
+                                                $res.Detail = ($notReady -join '; ')
+                                            } else {
+                                                $res.Status = 'UPGRADE_COMPLETED'
+                                            }
+                                        }
+                                    } elseif ($st -eq 'available' -and $curVer -ne $tgtVer -and -not $pendVer) {
+                                        $res.Status = 'AVAILABLE_OLD_VERSION'
+                                        $res.Detail = "cluster returned to 'available' on version $curVer (expected $tgtVer)"
+                                    } elseif ($st -eq 'available' -and $pendVer) {
+                                        $res.Status = 'PENDING_UPGRADE'
+                                        $res.Detail = "pending version: $pendVer"
+                                    } else {
+                                        $res.Status = $st.ToUpperInvariant()
+                                        if ($curVer -eq $tgtVer) { $res.Detail = "cluster upgraded to $curVer, waiting for 'available' (currently: $st)" }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        $raw = & aws rds describe-db-instances --db-instance-identifier $srcId @ra 2>&1
+                        $code = $LASTEXITCODE
+                        $out = New-Object System.Collections.Generic.List[string]
+                        $err = New-Object System.Collections.Generic.List[string]
+                        foreach ($l in @($raw)) {
+                            if ($null -eq $l) { continue }
+                            if ($l -is [System.Management.Automation.ErrorRecord]) { $err.Add("$l") } else { $out.Add([string]$l) }
+                        }
+                        if ($code -ne 0) {
+                            $txt = ((@($err) + @($out)) -join ' ').Trim()
+                            if ($txt -match 'DBInstanceNotFound') { $res.NotFound = $true }
+                            else {
+                                if (-not $txt) { $txt = "AWS CLI exited with code $code" }
+                                if ($txt.Length -gt 400) { $txt = $txt.Substring(0, 400) }
+                                $res.Error = $txt
+                            }
+                        } else {
+                            $data = ConvertFrom-Json -InputObject ((@($out)) -join "`n")
+                            if ($null -eq $data -or -not $data.PSObject.Properties['DBInstances']) {
+                                $res.Error = 'Unexpected response from describe-db-instances.'
+                            } else {
+                                $insts = @($data.DBInstances | Where-Object { $null -ne $_ })
+                                if ($insts.Count -eq 0) {
+                                    $res.NotFound = $true
+                                } else {
+                                    $inst = $insts[0]
+                                    if ([string]$inst.DBInstanceArn -match '^arn:[^:]+:rds:([^:]+):') { $res.Region = $Matches[1] }
+                                    $curVer = ([string]$inst.EngineVersion).Trim()
+                                    $st = ([string]$inst.DBInstanceStatus).Trim()
+                                    $pendVer = ''
+                                    if ($inst.PSObject.Properties['PendingModifiedValues'] -and $inst.PendingModifiedValues -and $inst.PendingModifiedValues.PSObject.Properties['EngineVersion'] -and $inst.PendingModifiedValues.EngineVersion) {
+                                        $pendVer = ([string]$inst.PendingModifiedValues.EngineVersion).Trim()
+                                    }
+                                    $res.CurrentVersion = $curVer
+                                    $res.HasPendingUpgrade = ($pendVer -ne '')
+                                    if (-not $st) {
+                                        $res.Error = 'DB instance has no status in the response.'
+                                    } elseif ($st -match $errStatusRx) {
+                                        $res.Status = 'FAILED'
+                                        $res.Detail = "DB instance status is '$st' (version: $curVer)"
+                                    } elseif ($curVer -eq $tgtVer -and $st -eq 'available') {
+                                        $res.Status = 'UPGRADE_COMPLETED'
+                                    } elseif ($st -eq 'available' -and $curVer -ne $tgtVer -and -not $pendVer) {
+                                        $res.Status = 'AVAILABLE_OLD_VERSION'
+                                        $res.Detail = "returned to 'available' on version $curVer (expected $tgtVer)"
+                                    } elseif ($st -eq 'available' -and $pendVer) {
+                                        $res.Status = 'PENDING_UPGRADE'
+                                        $res.Detail = "pending version: $pendVer"
+                                    } else {
+                                        $res.Status = $st.ToUpperInvariant()
+                                        if ($curVer -eq $tgtVer) { $res.Detail = "upgraded to $curVer, waiting for 'available' (currently: $st)" }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else {
                     $a = @('rds', 'describe-blue-green-deployments', '--blue-green-deployment-identifier', [string]$it.BgId,
                            '--profile', [string]$it.Profile, '--output', 'json', '--no-cli-pager')
@@ -733,7 +952,18 @@ function Get-BGTrackerQueryItems {
         # "looked in the wrong region/account" and must not mark the deployment as deleted.
         $ambiguous = [string]::IsNullOrWhiteSpace($prof) -or ([string]::IsNullOrWhiteSpace($region) -and [bool]$global:AWSRegion)
         if ([string]::IsNullOrWhiteSpace($prof)) { $prof = [string]$global:AWSProfile }
-        $q += [PSCustomObject]@{ BgId = [string]$it.BgId; Profile = $prof; Region = $region; Ambiguous = $ambiguous }
+        $kind = if ($it.PSObject.Properties['Kind'] -and $it.Kind) { [string]$it.Kind } else { 'BG' }
+        $resType = if ($it.PSObject.Properties['ResourceType'] -and $it.ResourceType) { [string]$it.ResourceType } else { 'instance' }
+        $q += [PSCustomObject]@{
+            BgId          = [string]$it.BgId
+            Kind          = $kind
+            ResourceType  = $resType
+            SourceDB      = [string]$it.SourceDB
+            TargetVersion = [string]$it.TargetVersion
+            Profile       = $prof
+            Region        = $region
+            Ambiguous     = $ambiguous
+        }
     }
     return $q
 }

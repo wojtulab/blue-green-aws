@@ -1,28 +1,287 @@
-﻿function Monitor-RDS-State {
+﻿$script:MonitorAbandonedJobs = New-Object System.Collections.Generic.List[object]
+
+function Clear-MonitorAbandonedJobs {
+    if ($script:MonitorAbandonedJobs.Count -eq 0) { return }
+    foreach ($j in @($script:MonitorAbandonedJobs.ToArray())) {
+        try {
+            if ($null -eq $j -or [string]$j.State -notin @('NotStarted', 'Running', 'Stopping')) {
+                if ($j) { Remove-Job -Job $j -Force -ErrorAction SilentlyContinue }
+                [void]$script:MonitorAbandonedJobs.Remove($j)
+            }
+        } catch { [void]$script:MonitorAbandonedJobs.Remove($j) }
+    }
+}
+
+function Stop-MonitorRefreshJobNoWait {
+    param($Job)
+    if (-not $Job) { return }
+    try {
+        if ($Job -is [System.Management.Automation.Job2]) { $Job.StopJobAsync() }
+        else { Stop-Job -Job $Job -ErrorAction SilentlyContinue }
+    } catch { Write-RdsIgnored $_ }
+    $script:MonitorAbandonedJobs.Add($Job)
+}
+
+function Start-MonitorRefreshJob {
+    <#
+    .DESCRIPTION
+    Starts ONE non-blocking background job that fetches fresh RDS instances (and optional CloudWatch
+    CPU/Connections metrics when the terminal is wide enough). Keeping AWS CLI off the UI thread makes
+    ESC and keyboard input respond immediately even while AWS calls are in flight.
+    #>
+    param($State, [switch]$WithMetrics, [switch]$MetricsOnly)
+    $prof = [string]$global:AWSProfile
+    $reg = [string]$global:AWSRegion
+    $key = Get-SessionCacheKey
+    $ids = @()
+    if ($MetricsOnly) {
+        $ids = @($State.Instances | ForEach-Object { [string]$_.DBInstanceIdentifier } | Where-Object { $_ } | Select-Object -Unique)
+    }
+    $idsJson = ConvertTo-Json -InputObject @($ids) -Compress
+    $startedAt = Get-Date
+    $State.Refreshing = $true
+    $State.LastAttempt = $startedAt
+
+    $sb = {
+        param([string]$AwsProfile, [string]$Region, [bool]$WithMetrics, [bool]$MetricsOnly, [string]$IdsJson, [string]$SessionKey, [datetime]$StartedAt)
+        $ErrorActionPreference = 'Continue'
+        $outObj = [ordered]@{
+            Ok           = $true
+            Instances    = $null
+            Metrics      = @{}
+            MetricsError = $null
+            Error        = $null
+            StartedAt    = $StartedAt
+            WithMetrics  = $WithMetrics
+            MetricsOnly  = $MetricsOnly
+            SessionKey   = $SessionKey
+        }
+        try {
+            $baseArgs = @('--output', 'json', '--no-cli-pager', '--profile', $AwsProfile)
+            if ($Region) { $baseArgs += @('--region', $Region) }
+            $ids = @()
+            if (-not $MetricsOnly) {
+                $raw = & aws rds describe-db-instances --query 'DBInstances[*]' @baseArgs 2>&1
+                $code = $LASTEXITCODE
+                $stdout = New-Object System.Collections.Generic.List[string]
+                $stderr = New-Object System.Collections.Generic.List[string]
+                foreach ($l in @($raw)) {
+                    if ($null -eq $l) { continue }
+                    if ($l -is [System.Management.Automation.ErrorRecord]) { $stderr.Add("$l") } else { $stdout.Add([string]$l) }
+                }
+                if ($code -ne 0) {
+                    $outObj.Ok = $false
+                    $txt = ((@($stderr) + @($stdout)) -join ' ').Trim()
+                    if (-not $txt) { $txt = "AWS CLI exited with code $code" }
+                    $outObj.Error = $txt
+                    return [PSCustomObject]$outObj
+                }
+                $parsed = ConvertFrom-Json -InputObject ((@($stdout)) -join "`n")
+                $list = @($parsed | Where-Object { $null -ne $_ })
+                $outObj.Instances = $list
+                $ids = @($list | ForEach-Object { [string]$_.DBInstanceIdentifier } | Where-Object { $_ } | Select-Object -Unique)
+            } else {
+                try { $ids = @((ConvertFrom-Json -InputObject $IdsJson) | Where-Object { $_ }) } catch { $ids = @() }
+            }
+
+            if ($WithMetrics -and $ids.Count -gt 0) {
+                $metrics = @{}
+                foreach ($id in $ids) { $metrics[$id] = @{ CPU = $null; Connections = $null } }
+                $end = (Get-Date).ToUniversalTime()
+                $start = $end.AddMinutes(-10)
+                $startStr = $start.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+                $endStr = $end.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+                $mNames = @('CPUUtilization', 'DatabaseConnections')
+                $allQ = New-Object System.Collections.Generic.List[object]
+                for ($m = 0; $m -lt $mNames.Count; $m++) {
+                    for ($i = 0; $i -lt $ids.Count; $i++) {
+                        $allQ.Add(@{
+                            Id         = "m$($m)_$($i)"
+                            MetricStat = @{
+                                Metric = @{ Namespace = 'AWS/RDS'; MetricName = $mNames[$m]; Dimensions = @(@{ Name = 'DBInstanceIdentifier'; Value = $ids[$i] }) }
+                                Period = 300
+                                Stat   = 'Average'
+                            }
+                            ReturnData = $true
+                        })
+                    }
+                }
+                for ($s = 0; $s -lt $allQ.Count; $s += 500) {
+                    $n = [math]::Min(500, $allQ.Count - $s)
+                    $chunk = [object[]]$allQ.GetRange($s, $n).ToArray()
+                    $tmp = $null
+                    try {
+                        $tmp = [System.IO.Path]::GetTempFileName()
+                        $qJson = ConvertTo-Json -InputObject @($chunk) -Depth 8 -Compress
+                        if (-not $qJson.StartsWith('[')) { $qJson = "[$qJson]" }
+                        [System.IO.File]::WriteAllText($tmp, $qJson, (New-Object System.Text.UTF8Encoding($false)))
+                        $cwRaw = & aws cloudwatch get-metric-data --start-time $startStr --end-time $endStr --metric-data-queries "file://$tmp" --scan-by TimestampDescending @baseArgs 2>&1
+                        $cwCode = $LASTEXITCODE
+                        $cwOut = New-Object System.Collections.Generic.List[string]
+                        $cwErr = New-Object System.Collections.Generic.List[string]
+                        foreach ($l in @($cwRaw)) {
+                            if ($null -eq $l) { continue }
+                            if ($l -is [System.Management.Automation.ErrorRecord]) { $cwErr.Add("$l") } else { $cwOut.Add([string]$l) }
+                        }
+                        if ($cwCode -ne 0) {
+                            $outObj.MetricsError = ((@($cwErr) + @($cwOut)) -join ' ').Trim()
+                        } else {
+                            $cwData = ConvertFrom-Json -InputObject ((@($cwOut)) -join "`n")
+                            foreach ($r in @($cwData.MetricDataResults)) {
+                                if (-not $r -or -not $r.Id) { continue }
+                                $vals = @($r.Values | Where-Object { $null -ne $_ })
+                                if ($vals.Count -eq 0) { continue }
+                                if ([string]$r.Id -match '^m(\d+)_(\d+)$') {
+                                    $mi = [int]$Matches[1]; $ii = [int]$Matches[2]
+                                    if ($ii -lt $ids.Count) {
+                                        if ($mi -eq 0) { $metrics[$ids[$ii]].CPU = [math]::Round([double]$vals[0], 0) }
+                                        elseif ($mi -eq 1) { $metrics[$ids[$ii]].Connections = [math]::Round([double]$vals[0], 0) }
+                                    }
+                                }
+                            }
+                        }
+                    } catch {
+                        $outObj.MetricsError = "$_"
+                    } finally {
+                        if ($tmp) { try { [System.IO.File]::Delete($tmp) } catch { $null = $_ } }
+                    }
+                }
+                $outObj.Metrics = $metrics
+            }
+        } catch {
+            $outObj.Ok = $false
+            $outObj.Error = "$_"
+        }
+        return [PSCustomObject]$outObj
+    }
+    return (Start-BackgroundJob -ScriptBlock $sb -ArgumentList @($prof, $reg, [bool]$WithMetrics, [bool]$MetricsOnly, $idsJson, $key, $startedAt))
+}
+
+function Receive-MonitorRefreshJob {
+    param($State, $Job, [datetime]$StartedAt, [int]$TimeoutSeconds = 90)
+    if (-not $Job) { return [PSCustomObject]@{ Done = $false; Changed = $false } }
+    $jState = [string]$Job.State
+    if ($jState -in @('NotStarted', 'Running', 'Stopping')) {
+        if (((Get-Date) - $StartedAt).TotalSeconds -ge $TimeoutSeconds) {
+            Stop-MonitorRefreshJobNoWait -Job $Job
+            $State.Refreshing = $false
+            $State.LastAttempt = Get-Date
+            $State.RefreshError = "refresh timed out at $((Get-Date).ToString('HH:mm:ss'))"
+            return [PSCustomObject]@{ Done = $true; Changed = $true }
+        }
+        return [PSCustomObject]@{ Done = $false; Changed = $false }
+    }
+
+    $res = $null
+    try { $res = @(Receive-Job -Job $Job -ErrorAction SilentlyContinue) | Select-Object -Last 1 } catch { Write-RdsIgnored $_ }
+    try { Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue } catch { Write-RdsIgnored $_ }
+    $State.Refreshing = $false
+    $State.LastAttempt = Get-Date
+
+    if (-not $res -or -not $res.Ok) {
+        $State.RefreshError = "refresh failed at $((Get-Date).ToString('HH:mm:ss'))"
+        return [PSCustomObject]@{ Done = $true; Changed = $true }
+    }
+    if (-not $res.MetricsOnly) {
+        $list = @($res.Instances | Where-Object { $null -ne $_ })
+        $State.Instances = $list
+        $State.DataTime = $res.StartedAt
+        $State.RefreshError = $null
+        if ([string]$res.SessionKey -eq (Get-SessionCacheKey)) {
+            $global:RDSInstancesCache = $list
+            $global:RDSInstancesCacheTime = $res.StartedAt
+            $global:RDSInstancesCacheKey = [string]$res.SessionKey
+        }
+    }
+    if ($res.WithMetrics) {
+        $State.Metrics = if ($res.Metrics) { $res.Metrics } else { @{} }
+        $State.MetricsError = $res.MetricsError
+        $State.MetricsTime = Get-Date
+    } elseif (-not $res.MetricsOnly) {
+        $State.Metrics = @{}
+        $State.MetricsTime = $null
+    }
+    return [PSCustomObject]@{ Done = $true; Changed = $true }
+}
+
+function Monitor-RDS-State {
     $state = New-MonitorState
+    # Seed from warm session cache for instant initial paint; background job immediately fetches fresh state.
+    if ($global:RDSInstancesCache -and $global:RDSInstancesCacheKey -eq (Get-SessionCacheKey)) {
+        $state.Instances = @($global:RDSInstancesCache | Where-Object { $null -ne $_ })
+        $state.DataTime = $global:RDSInstancesCacheTime
+    }
     $lastW = -1; $lastH = -1
     $dirty = $true
+    $refreshJob = $null
+    $refreshJobStarted = [datetime]::MinValue
     try { [Console]::CursorVisible = $false } catch { Write-RdsIgnored $_ }
     try { Clear-Host } catch { Write-RdsIgnored $_ }
 
     try {
         while ($true) {
+            Clear-MonitorAbandonedJobs
+
+            # --- input FIRST: ESC and filter/navigation keys are processed immediately (0 ms wait) ---
+            $hasKey = $false
+            try { $hasKey = [Console]::KeyAvailable } catch { $hasKey = $false }
+            while ($hasKey) {
+                $k = [Console]::ReadKey($true)
+                switch (Invoke-MonitorKey -State $state -Key $k) {
+                    'Exit'    { return }
+                    'Restart' { $global:RestartSessionSelection = $true; return }
+                    'Refresh' {
+                        if ($refreshJob) {
+                            Stop-MonitorRefreshJobNoWait -Job $refreshJob
+                            $refreshJob = $null
+                            $state.Refreshing = $false
+                        }
+                        $state.LastAttempt = $null
+                    }
+                    'Redraw'  { $dirty = $true }
+                    'Export'  {
+                        try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
+                        Clear-Host
+                        $rows = Get-MonitorExportRows -State $state
+                        if (@($rows).Count -eq 0) {
+                            Write-Host "Nothing to export (no instances in the current view)." -ForegroundColor Yellow
+                            Read-Host "Press Enter to return to the monitor..." | Out-Null
+                        } else {
+                            Export-Report -Data $rows -DefaultFileName "RDS-InstanceState" -SkipPrompt
+                        }
+                        try { [Console]::CursorVisible = $false } catch { Write-RdsIgnored $_ }
+                        Clear-Host
+                        $dirty = $true
+                    }
+                }
+                try { $hasKey = [Console]::KeyAvailable } catch { $hasKey = $false }
+            }
+
             try { $winHeight = $Host.UI.RawUI.WindowSize.Height } catch { $winHeight = 30 }
             try { $winWidth = $Host.UI.RawUI.WindowSize.Width } catch { $winWidth = 120 }
             if ($winHeight -lt 15) { $winHeight = 15 }
             $showCW = ($winWidth -ge 160)
 
+            # --- harvest finished background refresh (non-blocking) ---
+            if ($refreshJob) {
+                $hr = Receive-MonitorRefreshJob -State $state -Job $refreshJob -StartedAt $refreshJobStarted
+                if ($hr.Done) { $refreshJob = $null }
+                if ($hr.Changed) { $dirty = $true }
+            }
+
             # --- data refresh: timer (every 10 s) or columns that just became visible ---
             $refresh = Test-MonitorRefreshDue -State $state
             $metricsOnly = (-not $refresh) -and $showCW -and $null -eq $state.MetricsTime -and @($state.Instances).Count -gt 0
-            if ($refresh -or $metricsOnly) {
-                # Cache/log messages go to the line above the footer so they never scroll the frame
-                try { [Console]::SetCursorPosition(0, [math]::Max(0, $winHeight - 3)) } catch { Write-RdsIgnored $_ }
-                Update-MonitorData -State $state -WithMetrics:$showCW -MetricsOnly:$metricsOnly
-                $scrolled = $false
-                try { $scrolled = ([Console]::CursorTop -ge $winHeight - 1) -or ([Console]::WindowTop -ne 0) } catch { Write-RdsIgnored $_ }
-                if ($scrolled) { try { Clear-Host } catch { Write-RdsIgnored $_ } }
-                $dirty = $true
+            if (-not $refreshJob -and ($refresh -or $metricsOnly)) {
+                if ($global:TEST_RUN_ONCE) {
+                    try { [Console]::SetCursorPosition(0, [math]::Max(0, $winHeight - 3)) } catch { Write-RdsIgnored $_ }
+                    Update-MonitorData -State $state -WithMetrics:$showCW -MetricsOnly:$metricsOnly
+                    $dirty = $true
+                } else {
+                    $refreshJob = Start-MonitorRefreshJob -State $state -WithMetrics:$showCW -MetricsOnly:$metricsOnly
+                    $refreshJobStarted = Get-Date
+                    $dirty = $true
+                }
             }
 
             # --- redraw: only when something changed ---
@@ -39,37 +298,11 @@
 
             if ($global:TEST_RUN_ONCE) { break }
 
-            # --- input: keys only change in-memory state ---
-            $hasKey = $false
-            try { $hasKey = [Console]::KeyAvailable } catch { $hasKey = $false }
-            if (-not $hasKey) {
-                try { if (Invoke-BGWatcherTick) { $dirty = $true } } catch { Write-RdsIgnored $_ }
-                Start-Sleep -Milliseconds 100
-                continue
-            }
-            $k = [Console]::ReadKey($true)
-            switch (Invoke-MonitorKey -State $state -Key $k) {
-                'Exit'    { return }
-                'Restart' { $global:RestartSessionSelection = $true; return }
-                'Refresh' { $state.LastAttempt = $null }
-                'Redraw'  { $dirty = $true }
-                'Export'  {
-                    try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
-                    Clear-Host
-                    $rows = Get-MonitorExportRows -State $state
-                    if (@($rows).Count -eq 0) {
-                        Write-Host "Nothing to export (no instances in the current view)." -ForegroundColor Yellow
-                        Read-Host "Press Enter to return to the monitor..." | Out-Null
-                    } else {
-                        Export-Report -Data $rows -DefaultFileName "RDS-InstanceState" -SkipPrompt
-                    }
-                    try { [Console]::CursorVisible = $false } catch { Write-RdsIgnored $_ }
-                    Clear-Host
-                    $dirty = $true
-                }
-            }
+            try { if (Invoke-BGWatcherTick) { $dirty = $true } } catch { Write-RdsIgnored $_ }
+            Start-Sleep -Milliseconds 30
         }
     } finally {
+        if ($refreshJob) { Stop-MonitorRefreshJobNoWait -Job $refreshJob }
         try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
     }
 }

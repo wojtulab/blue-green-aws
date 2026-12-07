@@ -274,6 +274,162 @@ function Write-InstOpsMonitoringTag {
     Write-Host "SSG-MONITORING: $monTagVal" -ForegroundColor $monColor
 }
 
+function Wait-InstOpsResourceAvailable {
+    <#
+    .DESCRIPTION
+    Polls an RDS instance or cluster until it reaches 'available' (including all cluster members),
+    then waits -SettleSeconds and re-checks once to catch automatic post-start backups/snapshots
+    that AWS often initiates shortly after start-db-instance / start-db-cluster.
+    ESC skips the wait. Returns $true when stably available, $false when skipped, failed or timed out.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ResourceId,
+        [switch]$IsCluster,
+        [int]$IntervalSeconds = 15,
+        [int]$SettleSeconds = 30,
+        [int]$TimeoutMinutes = 60
+    )
+    $start = Get-Date
+    $errors = 0
+    $settled = $false
+    $resLabel = if ($IsCluster) { "cluster '$ResourceId'" } else { "instance '$ResourceId'" }
+    Write-Host "Waiting for $resLabel to become 'available' (checked every ${IntervalSeconds}s, ESC = stop waiting)..." -ForegroundColor Cyan
+
+    while ($true) {
+        $status = $null
+        $notReadyMembers = @()
+        try {
+            if ($IsCluster) {
+                $cd = Invoke-AwsJson -Arguments @('rds', 'describe-db-clusters', '--db-cluster-identifier', $ResourceId, '--profile', $global:AWSProfile)
+                $cl = if ($cd -and $cd.DBClusters) { @($cd.DBClusters)[0] } else { $null }
+                if (-not $cl) { Write-Host "  Cluster '$ResourceId' was not found." -ForegroundColor Red; return $false }
+                $status = [string]$cl.Status
+                if ($status -eq 'available') {
+                    $md = Invoke-AwsJson -Arguments @('rds', 'describe-db-instances', '--filters', "Name=db-cluster-id,Values=$ResourceId", '--profile', $global:AWSProfile)
+                    foreach ($m in @($md.DBInstances | Where-Object { $_ })) {
+                        if ([string]$m.DBInstanceStatus -ne 'available') {
+                            $notReadyMembers += "$($m.DBInstanceIdentifier): $($m.DBInstanceStatus)"
+                        }
+                    }
+                }
+            } else {
+                $idObj = Invoke-AwsJson -Arguments @('rds', 'describe-db-instances', '--db-instance-identifier', $ResourceId, '--profile', $global:AWSProfile)
+                $inst = if ($idObj -and $idObj.DBInstances) { @($idObj.DBInstances)[0] } else { $null }
+                if (-not $inst) { Write-Host "  Instance '$ResourceId' was not found." -ForegroundColor Red; return $false }
+                $status = [string]$inst.DBInstanceStatus
+            }
+            $errors = 0
+        } catch {
+            $errors++
+            Write-Host "  $($ResourceId): could not read status ($((Get-AwsErrorKind $_))): $($_.Exception.Message)" -ForegroundColor Yellow
+            if ($errors -ge 5) { Write-Host "  Giving up after repeated errors." -ForegroundColor Red; return $false }
+        }
+
+        if ($status -match '^(?i)(failed|incompatible-parameters|incompatible-option-group|incompatible-network|restore-error|storage-full|deleted|deleting)$') {
+            Write-Host "  $($ResourceId): $status - cannot proceed with upgrade." -ForegroundColor Red
+            return $false
+        }
+
+        if ($status -eq 'available' -and $notReadyMembers.Count -eq 0) {
+            if (-not $settled -and $SettleSeconds -gt 0) {
+                $settled = $true
+                Write-Host "  $($ResourceId): available - waiting ${SettleSeconds}s to ensure AWS does not start a post-start backup (ESC = continue now)..." -ForegroundColor Green
+                $settleSlices = [math]::Max(1, $SettleSeconds * 4)
+                for ($si = 0; $si -lt $settleSlices; $si++) {
+                    if (Test-InstOpsEscPressed) { Write-Host "  Settle wait skipped (ESC)." -ForegroundColor Yellow; return $true }
+                    if (($si % 20) -eq 0) { try { Invoke-BGWatcherTick | Out-Null } catch { Write-RdsIgnored $_ } }
+                    Start-Sleep -Milliseconds 250
+                }
+                continue
+            }
+            Write-Host "  $($ResourceId): available (ready for upgrade)" -ForegroundColor Green
+            return $true
+        }
+
+        if ($settled) {
+            $settled = $false
+            $extra = if ($notReadyMembers.Count -gt 0) { " ($($notReadyMembers -join ', '))" } else { '' }
+            Write-Host "  $($ResourceId): entered '$status'$extra (post-start backup/activity) - waiting until 'available' again..." -ForegroundColor Yellow
+        } elseif ($status) {
+            $extra = if ($notReadyMembers.Count -gt 0) { " (members: $($notReadyMembers -join ', '))" } else { '' }
+            Write-Host "  $($ResourceId): $status$extra" -ForegroundColor DarkGray
+        }
+
+        if (((Get-Date) - $start).TotalMinutes -ge $TimeoutMinutes) {
+            Write-Host "Timed out after $TimeoutMinutes minutes waiting for $resLabel to become 'available'." -ForegroundColor Yellow
+            return $false
+        }
+        $slices = [math]::Max(1, $IntervalSeconds * 4)
+        for ($i = 0; $i -lt $slices; $i++) {
+            if (Test-InstOpsEscPressed) { Write-Host "Wait skipped (ESC)." -ForegroundColor Yellow; return $false }
+            if (($i % 20) -eq 0) { try { Invoke-BGWatcherTick | Out-Null } catch { Write-RdsIgnored $_ } }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
+function Invoke-InstOpsOfferStopAfterCancel {
+    param(
+        [string]$ResourceId,
+        [switch]$IsCluster,
+        [switch]$NoPrompt
+    )
+    if ($global:DryRun -or [string]::IsNullOrWhiteSpace($ResourceId)) { return }
+    $resLabel = if ($IsCluster) { 'Cluster' } else { 'Instance' }
+    if (-not $NoPrompt) {
+        Write-Host ""
+        if (-not (Read-InstOpsYesNo -Prompt "$resLabel '$ResourceId' was STOPPED before this upgrade flow. Stop it again now? [Y/n]" -Default $true)) { return }
+    }
+    $stopArgs = if ($IsCluster) {
+        @('rds', 'stop-db-cluster', '--db-cluster-identifier', $ResourceId, '--profile', $global:AWSProfile)
+    } else {
+        @('rds', 'stop-db-instance', '--db-instance-identifier', $ResourceId, '--profile', $global:AWSProfile)
+    }
+    try {
+        Write-Host "Stopping $resLabel '$ResourceId'..." -ForegroundColor Yellow
+        Invoke-AWS-WithRetry -Arguments $stopArgs | Out-Null
+        Clear-InstanceCache
+        Write-Host "Stop initiated for '$ResourceId'." -ForegroundColor Green
+    } catch {
+        Write-Host "Failed to stop '$ResourceId' ($((Get-AwsErrorKind $_))): $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+
+function Register-InstOpsUpgradeTracking {
+    # Notifications: auto-track the engine upgrade (ALWAYS / ASK / DISABLED from the notification config), matching Blue/Green.
+    param(
+        [Parameter(Mandatory = $true)]$Plan,
+        [string]$FromVersion,
+        [string]$ResourceArn,
+        [switch]$WasStopped
+    )
+    $targetId = if ($Plan.IsCluster) { [string]$Plan.ClusterId } else { [string]$Plan.InstanceId }
+    $resType = if ($Plan.IsCluster) { 'cluster' } else { 'instance' }
+    $region = $null
+    if ($ResourceArn -and $ResourceArn -match '^arn:[^:]+:rds:([^:]+):') { $region = $Matches[1] }
+    try {
+        $notifCfg = Get-BGNotificationConfig
+        $shouldTrack = $false
+        if ($notifCfg.AutoTrackOnCreate -eq 'ALWAYS') {
+            $shouldTrack = $true
+            $stopNote = if ($WasStopped) { ' and prompted to stop it again' } else { '' }
+            Write-Host "`n[Notifications] Auto-tracking enabled. You will be notified$stopNote when the engine upgrade finishes." -ForegroundColor Green
+        } elseif ($notifCfg.AutoTrackOnCreate -eq 'ASK' -or $WasStopped) {
+            $stopNote = if ($WasStopped) { ' and prompt to stop it again' } else { '' }
+            $ans = Read-Host "`nTrack this engine upgrade and notify when finished (Toast + Sound$stopNote)? (Y/n)"
+            if ($ans -notmatch '^(?i)n') { $shouldTrack = $true }
+        }
+        if ($shouldTrack) {
+            $added = Add-TrackedEngineUpgrade -ResourceId $targetId -ResourceType $resType -FromVersion $FromVersion -TargetVersion ([string]$Plan.TargetVersion) -Profile $global:AWSProfile -Region $region -WasStopped:$WasStopped
+            if ($added) {
+                Write-Host "Engine upgrade registered for notifications! ($targetId -> $($Plan.TargetVersion))" -ForegroundColor Green
+            }
+        }
+    } catch {
+        Write-Log "Could not register engine upgrade for tracking: $_" -ForegroundColor DarkGray
+    }
+}
+
 function Upgrade-Database-Interactive {
     if (!$global:SelectedInstance) {
         Write-Host "No active instance selected. Please select an instance first." -ForegroundColor Yellow
@@ -311,6 +467,60 @@ function Upgrade-Database-Interactive {
         if ($cluster -and $cluster.EngineVersion) { $curVer = [string]$cluster.EngineVersion }
     }
 
+    # --- Stopped resource: start first and wait for stable 'available' (including any post-start backup) ---
+    $wasStopped = $false
+    $startTargetId = if ($role.IsClusterMember) { $role.ClusterId } else { $selId }
+    $curStatus = if ($role.IsClusterMember -and $cluster) { [string]$cluster.Status } else { [string]$instance.DBInstanceStatus }
+    if ($curStatus -eq 'stopped') {
+        $resKindLabel = if ($role.IsClusterMember) { "cluster '$startTargetId'" } else { "instance '$startTargetId'" }
+        Show-Header
+        Write-Host "UPGRADE DATABASE ENGINE - DATABASE IS STOPPED" -ForegroundColor Yellow
+        Write-Host "------------------------------------------"
+        Write-Host "Selected $resKindLabel is currently STOPPED." -ForegroundColor Yellow
+        Write-Host "AWS RDS requires it to be 'available' before upgrading the engine." -ForegroundColor Gray
+        Write-Host "After starting, AWS may also run an automatic backup before it settles in 'available'." -ForegroundColor DarkGray
+        Write-Host "The tool will remember that it was STOPPED and ask whether to stop it again after the upgrade completes." -ForegroundColor Cyan
+        Write-Host ""
+        if (-not (Read-InstOpsYesNo -Prompt "Start $resKindLabel now and wait until it is 'available'? [Y/n]" -Default $true)) {
+            Write-Host "Operation cancelled." -ForegroundColor Yellow
+            Read-Host "Press Enter to menu..."
+            return
+        }
+        $startArgs = if ($role.IsClusterMember) {
+            @('rds', 'start-db-cluster', '--db-cluster-identifier', $startTargetId, '--profile', $global:AWSProfile)
+        } else {
+            @('rds', 'start-db-instance', '--db-instance-identifier', $startTargetId, '--profile', $global:AWSProfile)
+        }
+        try {
+            Write-Host "Starting $resKindLabel..." -ForegroundColor Cyan
+            Invoke-AWS-WithRetry -Arguments $startArgs | Out-Null
+            Clear-InstanceCache
+            $wasStopped = $true
+        } catch {
+            Write-Host "Failed to start $resKindLabel ($((Get-AwsErrorKind $_))): $($_.Exception.Message)" -ForegroundColor Red
+            Read-Host "Press Enter to menu..."
+            return
+        }
+        if ($global:DryRun) {
+            Write-Host "[DRY-RUN] Start not executed; continuing upgrade preview..." -ForegroundColor Magenta
+        } else {
+            $availOk = Wait-InstOpsResourceAvailable -ResourceId $startTargetId -IsCluster:$role.IsClusterMember
+            if (-not $availOk -and -not (Read-InstOpsYesNo -Prompt "$resKindLabel is not stably 'available' yet. Continue to version selection anyway? (y/N)" -Default $false)) {
+                Invoke-InstOpsOfferStopAfterCancel -ResourceId $startTargetId -IsCluster:$role.IsClusterMember
+                Read-Host "Press Enter to menu..."
+                return
+            }
+            $refreshed = Get-CurrentInstanceObject -InstanceId $selId -Force
+            if ($refreshed) { $instance = $refreshed; $global:SelectedInstance = $refreshed; $curVer = [string]$instance.EngineVersion }
+            if ($role.IsClusterMember) {
+                try {
+                    $cd2 = Invoke-AwsJson -Arguments @("rds", "describe-db-clusters", "--db-cluster-identifier", $role.ClusterId, "--profile", $global:AWSProfile)
+                    if ($cd2 -and $cd2.DBClusters) { $cluster = @($cd2.DBClusters)[0]; if ($cluster.EngineVersion) { $curVer = [string]$cluster.EngineVersion } }
+                } catch { Write-RdsIgnored $_ }
+            }
+        }
+    }
+
     $force = $false
     $curInfo = $null
     $selectedTarget = $null
@@ -343,7 +553,10 @@ function Upgrade-Database-Interactive {
         $options += "Cancel"
         $r = Resolve-MenuResult -Result (Show-Menu -Title "Select Target Version (Current: $curVer)" -Options $options -EnableFilter) -Count $options.Count -ExcludeLast 1
         if ($r.Action -eq 'Refresh') { $force = $true; continue }
-        if ($r.Action -ne 'Selected') { return }
+        if ($r.Action -ne 'Selected') {
+            if ($wasStopped) { Invoke-InstOpsOfferStopAfterCancel -ResourceId $startTargetId -IsCluster:$role.IsClusterMember }
+            return
+        }
         $selectedTarget = $targets[$r.Index]
         break
     }
@@ -488,9 +701,11 @@ function Upgrade-Database-Interactive {
     if ($plan.OptionGroup) { Write-Host "Option group:   $($plan.OptionGroup)" -ForegroundColor White }
     Write-Host "Snapshot:       $(if ($wantSnap) { $snapName } else { 'none' })" -ForegroundColor White
     Write-Host "Apply:          $(if ($plan.ApplyNow) { 'IMMEDIATELY (downtime now)' } else { 'next maintenance window' })" -ForegroundColor White
+    if ($wasStopped) { Write-Host "Previous state: STOPPED (will ask to stop again after upgrade completes)" -ForegroundColor Yellow }
     $confirmId = if ($plan.IsCluster) { $plan.ClusterId } else { $selId }
     if (-not (Confirm-CriticalAction -Action 'UPGRADE' -Resources @($confirmId))) {
         Write-Host "Operation cancelled." -ForegroundColor Yellow
+        if ($wasStopped) { Invoke-InstOpsOfferStopAfterCancel -ResourceId $startTargetId -IsCluster:$role.IsClusterMember }
         Read-Host "Press Enter to menu..."
         return
     }
@@ -538,9 +753,22 @@ function Upgrade-Database-Interactive {
             }
             Write-Host "Status: $status" -ForegroundColor Gray
             if ($pending) { Write-Host "Pending engine version: $pending $(if (-not $plan.ApplyNow) { '(applied in the next maintenance window)' })" -ForegroundColor Gray }
+            if ($plan.ApplyNow) {
+                $resArn = if ($plan.IsCluster -and $cluster -and $cluster.DBClusterArn) { [string]$cluster.DBClusterArn } else { [string]$instance.DBInstanceArn }
+                Register-InstOpsUpgradeTracking -Plan $plan -FromVersion $curVer -ResourceArn $resArn -WasStopped:$wasStopped
+            } else {
+                Write-Host "(Scheduled for next maintenance window - background completion notifications apply to immediate upgrades.)" -ForegroundColor DarkGray
+                if ($wasStopped) {
+                    Write-Host "NOTE: '$startTargetId' was STOPPED before this flow; maintenance-window upgrades only run while the database is available." -ForegroundColor Yellow
+                    if (Read-InstOpsYesNo -Prompt "Stop '$startTargetId' again now anyway? (y/N)" -Default $false) {
+                        Invoke-InstOpsOfferStopAfterCancel -ResourceId $startTargetId -IsCluster:$role.IsClusterMember -NoPrompt
+                    }
+                }
+            }
         }
     } catch {
         Write-Host "Upgrade failed ($((Get-AwsErrorKind $_))): $($_.Exception.Message)" -ForegroundColor Red
+        if ($wasStopped) { Invoke-InstOpsOfferStopAfterCancel -ResourceId $startTargetId -IsCluster:$role.IsClusterMember }
     }
     Read-Host "Press Enter to menu..."
 }
