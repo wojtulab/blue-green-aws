@@ -169,6 +169,12 @@ function New-BGDeployment-Interactive {
             if ($go -notmatch '^y(es)?$') { return }
         }
 
+        # 1b. Pre-BG Read Replica workflow (document config -> delete -> recreate after BG cleanup)
+        $rrPre = Invoke-BGCreateReadReplicaPreStep -SourceInstance $sourceObj -Plan $plan
+        if ($rrPre.Action -ne 'Continue') { return }
+        $linkedRrPaths = @($rrPre.StatePaths)
+        if ($rrPre.RefreshedSource) { $sourceObj = $rrPre.RefreshedSource }
+
         # 2. Target engine version (one describe call)
         $ver = Select-BGCreateTargetVersion -Engine $plan.Engine -CurrentVersion $plan.CurrentVersion
         if ($ver.Action -ne 'OK') { return }
@@ -276,7 +282,10 @@ function New-BGDeployment-Interactive {
         Invoke-BGCreateMonitoringStep -InstanceId $plan.InstanceId
 
         # 9. Create
-        $null = Invoke-BGCreateDeployment -Plan $plan -Arguments $cmdArgs
+        $createdBgId = Invoke-BGCreateDeployment -Plan $plan -Arguments $cmdArgs
+        if ($createdBgId -and $linkedRrPaths.Count -gt 0) {
+            Set-BGReadReplicaDeploymentLink -StatePaths $linkedRrPaths -BGDeploymentId $createdBgId -BGDeploymentName $plan.Name
+        }
         $null = Read-Host 'Press Enter to menu...'
     } catch {
         # Never take the whole tool down: report, log the details and go back to the menu.
@@ -536,7 +545,7 @@ function global:Test-BGDeploymentPreflight {
                     $reps = if ($isAurora) { @($cluster.ReadReplicaIdentifiers) } else { @($inst.ReadReplicaDBInstanceIdentifiers) + @($inst.ReadReplicaDBClusterIdentifiers) }
                     $reps = @($reps | Where-Object { $_ } | ForEach-Object { [string]$_ })
                     if ($reps.Count -gt 0) {
-                        $results.Add((New-BGPreflightResult 'Read replicas' 'WARN' "$($reps.Count) replica(s): $($reps -join ', ') - replicas are recreated in green; cross-Region replicas are not supported"))
+                        $results.Add((New-BGPreflightResult 'Read replicas' 'WARN' "$($reps.Count) replica(s): $($reps -join ', ') - standard procedure: document and delete before BG (if kept, recreated in green; cross-Region replicas are not supported)"))
                     } else {
                         $results.Add((New-BGPreflightResult 'Read replicas' 'PASS' 'none'))
                     }

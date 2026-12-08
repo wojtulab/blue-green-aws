@@ -101,6 +101,7 @@ function Get-RdsMenuEntries {
         (New-ShellMenuEntry -Label "Update OS" -Command 'Update-OperatingSystem'),
         (New-ShellMenuEntry -Label "Execute Switchover" -Command 'Invoke-Switchover-Interactive'),
         (New-ShellMenuEntry -Label "Batch Switchover + Stop Old Blue" -Command 'Invoke-BatchSwitchoverStop-Interactive'),
+        (New-ShellMenuEntry -Label "Recreate Saved Read Replica" -Command 'Invoke-BGReadReplicaRecreate-Interactive'),
         (New-ShellMenuEntry -Label "Apply Pending Maintenance" -Command 'Apply-PendingMaintenance'),
         (New-ShellMenuSeparator),
         (New-ShellMenuEntry -Label "Tag Management (SSG-MONITORING)" -Command 'Set-RDSMonitoringTag-Interactive'),

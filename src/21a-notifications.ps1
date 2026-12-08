@@ -48,6 +48,7 @@
                 continue
             }
             $isUpgrade = ($item.PSObject.Properties['Kind'] -and [string]$item.Kind -eq 'ENGINE_UPGRADE')
+            $isReplicaCreate = ($item.PSObject.Properties['Kind'] -and [string]$item.Kind -eq 'READ_REPLICA_CREATE')
             if (ConvertTo-BGTrackerBool $x.NotFound) {
                 if (ConvertTo-BGTrackerBool $x.Ambiguous) {
                     $e = "Not found with profile '$($x.Profile)' in the current region; this entry has no recorded region, so it is not marked as deleted."
@@ -64,6 +65,8 @@
                 $sum.Deleted++
                 if ($isUpgrade) {
                     Write-Log "[TRACKER] Engine upgrade target $label no longer exists - marked DELETED." -NoConsole
+                } elseif ($isReplicaCreate) {
+                    Write-Log "[TRACKER] Read Replica $label no longer exists - marked DELETED." -NoConsole
                 } else {
                     Write-Log "[TRACKER] Deployment $label no longer exists - marked DELETED." -NoConsole
                 }
@@ -116,6 +119,26 @@
                     $msg = "Engine upgrade of '$($item.SourceDB)' failed: $failDetail"
                     Write-Log "[NOTIFICATION] $msg" -NoConsole
                     $toNotify += [PSCustomObject]@{ BgId = [string]$item.BgId; Title = 'RDS Engine Upgrade Failed'; Message = $msg; Status = $st }
+                }
+            } elseif ($isReplicaCreate) {
+                if ($st) { Set-BGTrackerProperty $item 'Status' $st }
+                if ($st -in $script:BGTrackerSuccessStatuses) {
+                    Set-BGTrackerProperty $item 'Notified' $true
+                    Set-BGTrackerProperty $item 'CompletedAt' $now
+                    Set-BGTrackerProperty $item 'LastDetail' $null
+                    $sum.Completed++
+                    $primPart = if ($item.PSObject.Properties['PrimaryDB'] -and $item.PrimaryDB) { " (of '$($item.PrimaryDB)')" } else { '' }
+                    $msg = "Read Replica '$($item.SourceDB)'$primPart is now available."
+                    Write-Log "[NOTIFICATION] $msg" -NoConsole
+                    $toNotify += [PSCustomObject]@{ BgId = [string]$item.BgId; Title = 'RDS Read Replica Ready'; Message = $msg; Status = $st }
+                } elseif ($st -in $script:BGTrackerErrorStatuses) {
+                    Set-BGTrackerProperty $item 'Notified' $true
+                    Set-BGTrackerProperty $item 'CompletedAt' $now
+                    $sum.Failed++
+                    $failDetail = if ($detailText) { $detailText } else { $st }
+                    $msg = "Read Replica '$($item.SourceDB)' creation failed: $failDetail"
+                    Write-Log "[NOTIFICATION] $msg" -NoConsole
+                    $toNotify += [PSCustomObject]@{ BgId = [string]$item.BgId; Title = 'RDS Read Replica Failed'; Message = $msg; Status = $st }
                 }
             } else {
                 if ($st) { Set-BGTrackerProperty $item 'Status' $st }
@@ -233,6 +256,74 @@ function global:Reset-BGWatcherState {
     $script:BGNotifiedIds = @{}
     $script:BGStopDeferredIds = @{}
     $global:BGUpgradeStopPromptPending = $false
+}
+
+function global:Add-TrackedReadReplicaCreate {
+    param(
+        [Parameter(Mandatory = $true)][string]$ReplicaId,
+        [string]$SourceDB = '',
+        [Alias('Profile')][string]$ProfileName,
+        [string]$Region
+    )
+    if ([string]::IsNullOrWhiteSpace($ReplicaId)) { return }
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = $global:AWSProfile }
+    if ([string]::IsNullOrWhiteSpace($Region)) {
+        try { $Region = Get-EffectiveRegion } catch { $Region = $global:AWSRegion }
+    }
+    if (-not (Enter-BGTrackerLock -TimeoutMs 5000)) {
+        Write-Log "Could not register Read Replica for tracking: tracker file is locked by another window." -ForegroundColor Yellow
+        return
+    }
+    try {
+        $r = Read-BGTrackerFile
+        if (-not $r.Ok) {
+            Write-Log "Could not register Read Replica for tracking: $($r.Error)" -ForegroundColor Yellow
+            return
+        }
+        $list = @($r.Items)
+        $existing = @($list | Where-Object {
+            $_ -and $_.PSObject.Properties['Kind'] -and [string]$_.Kind -eq 'READ_REPLICA_CREATE' -and
+            -not (ConvertTo-BGTrackerBool $_.Notified) -and
+            [string]$_.SourceDB -eq $ReplicaId -and
+            [string]$_.Profile -eq $ProfileName
+        })
+        if ($existing.Count -gt 0) { return $list }
+
+        $baseId = "rr:$ReplicaId`:$(Get-Date -Format 'yyyyMMddHHmmss')"
+        $bgId = $baseId
+        $suffix = 1
+        while (@($list | Where-Object { $_ -and [string]$_.BgId -eq $bgId }).Count -gt 0) {
+            $suffix++
+            $bgId = "$baseId-$suffix"
+        }
+
+        $newItem = [PSCustomObject]@{
+            BgId          = $bgId
+            Kind          = 'READ_REPLICA_CREATE'
+            ResourceType  = 'instance'
+            BgName        = "[Read Replica] $ReplicaId"
+            SourceDB      = $ReplicaId
+            PrimaryDB     = $SourceDB
+            Profile       = $ProfileName
+            Region        = $Region
+            TargetVersion = 'Read Replica'
+            CreatedAt     = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+            Status        = "CREATING"
+            Notified      = $false
+            CompletedAt   = $null
+            LastChecked   = $null
+            LastError     = $null
+            LastDetail    = $null
+        }
+        $list += $newItem
+        Write-BGTrackerFile -Items $list
+        Write-Log "Tracked Read Replica creation registered: $ReplicaId ($bgId)" -NoConsole
+        return $list
+    } catch {
+        Write-Log "Could not register Read Replica for tracking: $_" -ForegroundColor Yellow
+    } finally {
+        Exit-BGTrackerLock
+    }
 }
 
 function global:Get-PendingUpgradeStopItems {
@@ -618,7 +709,9 @@ function global:Show-TrackedDeployments-View {
                 "AVAILABLE" { "Green" }
                 "SWITCHOVER_COMPLETED" { "Green" }
                 "UPGRADE_COMPLETED" { "Green" }
+                "REPLICA_READY" { "Green" }
                 "PROVISIONING" { "Yellow" }
+                "CREATING" { "Yellow" }
                 "SWITCHOVER_IN_PROGRESS" { "Yellow" }
                 "UPGRADING" { "Yellow" }
                 "MODIFYING" { "Yellow" }

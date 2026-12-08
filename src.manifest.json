@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "e399d7774367a5b9766e7efc684bea15ea5ce4a16019956608b7372b4fd6c594"
+      "sha256": "35fb705aa38ce6eea04e17a1228749a6a6c93463915ab299436a60a871119043"
     },
     {
       "name": "10-core-base.ps1",
@@ -18,7 +18,7 @@
     },
     {
       "name": "20-ui.ps1",
-      "sha256": "be652940a79d9e4aa6511f57ce3dc27ded172aa09ec279e7c4408e35e5f827e9"
+      "sha256": "8788c09b8a1c263d591683c98453f7aa006ddbae1312bd4390504d9f19e8a498"
     },
     {
       "name": "20a-ui.ps1",
@@ -26,11 +26,11 @@
     },
     {
       "name": "21-notifications.ps1",
-      "sha256": "5fdbe45a3c63a25097149e1443d05d07a697602d3aee32f29cb5fd0a1af62eb7"
+      "sha256": "587d02fc7a564e9b69f30ad2ac280ac43e96135ee0736464bb6c8360cf78035f"
     },
     {
       "name": "21a-notifications.ps1",
-      "sha256": "20569630d03ce89c07553370f9c4337191fcc9bd11d82a933f21c52553c04ffe"
+      "sha256": "d9408e231887dfb82db9cec0608efd3a225d965f739dc483987540e866532e1b"
     },
     {
       "name": "30-session.ps1",
@@ -70,7 +70,7 @@
     },
     {
       "name": "41b-patching-analysis.ps1",
-      "sha256": "b434268d3574728099ae5aacde426a0ac032c4eaf4e7d71f8fc6f7b1437d56eb"
+      "sha256": "b1784e7c6b85f1e1276dd7b4046c79f86b21f1059f16a25f63916bfcaa909050"
     },
     {
       "name": "41c-minor-upgrade-sheet.ps1",
@@ -102,7 +102,7 @@
     },
     {
       "name": "44a-bg-create.ps1",
-      "sha256": "680e21107ce382d6891c6e69efb3e1baa28b414d2b1c938aa02cbab8e79b1cf0"
+      "sha256": "c7bb5e57206af3f0554f9655b0da412d0d309659acb753fe39c93c63bd73d249"
     },
     {
       "name": "44b-bg-create.ps1",
@@ -111,6 +111,14 @@
     {
       "name": "44c-bg-preflight.ps1",
       "sha256": "13f535d6a0c9fac747fdda90ad96afef35a7374fb0941eb22970d09098e04ac2"
+    },
+    {
+      "name": "44d-bg-read-replica.ps1",
+      "sha256": "39bdb587a28cfb737428e107f9343e83ee7aa6be946339363e697e5649b290ea"
+    },
+    {
+      "name": "44e-bg-read-replica.ps1",
+      "sha256": "e3d0656b578adf20a03987a1b61be7e71d1568ce06b92b87f28ed7fa57de514c"
     },
     {
       "name": "45-bg-monitor.ps1",
@@ -122,7 +130,7 @@
     },
     {
       "name": "46-bg-switchover-delete.ps1",
-      "sha256": "546145605a561b09454cc4ef12429a84d659e49468c291751e16eabd8cb85f9c"
+      "sha256": "4fd4af344d1027c59a52d7da50d85f81512e274d4cd43e7a67b86c4bf963993a"
     },
     {
       "name": "46a-bg-switchover-delete.ps1",
@@ -138,7 +146,7 @@
     },
     {
       "name": "90-app.ps1",
-      "sha256": "4badc7fcec09a3a8a436a768938a62344945877153caad8040f5b30539dd7c81"
+      "sha256": "6a73511bf0773404b50d1c497c68138fde37a45d566e50d05dc142a30c03c94a"
     },
     {
       "name": "90a-programs.ps1",

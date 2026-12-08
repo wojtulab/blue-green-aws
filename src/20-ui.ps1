@@ -46,7 +46,15 @@ function global:Get-Header-Lines {
         try {
             $cfgStamp = if ($global:NotificationConfigPath -and (Test-Path -LiteralPath $global:NotificationConfigPath)) { (Get-Item -LiteralPath $global:NotificationConfigPath).LastWriteTimeUtc.Ticks } else { -1 }
             $trkStamp = if ($global:TrackedDeploymentsPath -and (Test-Path -LiteralPath $global:TrackedDeploymentsPath)) { (Get-Item -LiteralPath $global:TrackedDeploymentsPath).LastWriteTimeUtc.Ticks } else { -1 }
-            $cacheKey = "$($global:NotificationConfigPath)|$cfgStamp|$($global:TrackedDeploymentsPath)|$trkStamp|$($global:AWSProfile)"
+            $rrDir = if ($global:TrackedDeploymentsPath) { Join-Path (Split-Path -Parent $global:TrackedDeploymentsPath) 'read_replicas' } else { '' }
+            $rrStamp = -1
+            $rrFiles = @()
+            if ($rrDir -and (Test-Path -LiteralPath $rrDir)) {
+                $rrFiles = @(Get-ChildItem -LiteralPath $rrDir -Filter '*.json' -File -ErrorAction SilentlyContinue)
+                $rrStamp = $rrFiles.Count
+                foreach ($rf in $rrFiles) { $rrStamp = "$rrStamp|$($rf.Name):$($rf.LastWriteTimeUtc.Ticks)" }
+            }
+            $cacheKey = "$($global:NotificationConfigPath)|$cfgStamp|$($global:TrackedDeploymentsPath)|$trkStamp|$rrStamp|$($global:AWSProfile)"
             if (-not $script:HeaderNotifyCache -or $script:HeaderNotifyCache.Key -ne $cacheKey) {
                 $cfgN = Get-BGNotificationConfig
                 $allTracked = @(Get-TrackedBGDeployments)
@@ -58,15 +66,27 @@ function global:Get-Header-Lines {
                     $_.PSObject.Properties['WasStopped'] -and (ConvertTo-BGTrackerBool $_.WasStopped) -and
                     -not ($_.PSObject.Properties['StopPrompted'] -and (ConvertTo-BGTrackerBool $_.StopPrompted))
                 }).Count
+                $nRrPending = 0
+                foreach ($rf in $rrFiles) {
+                    try {
+                        $rrObj = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($rf.FullName, [System.Text.Encoding]::UTF8))
+                        if ($rrObj -and [string]$rrObj.Profile -eq [string]$global:AWSProfile -and [string]$rrObj.Status -eq 'DELETED_PRE_BG') {
+                            $nRrPending++
+                        }
+                    } catch { Write-RdsIgnored $_ }
+                }
                 $how = @(@($(if ($cfgN.EnableDesktopToast) { 'toast' }), $(if ($cfgN.EnableSound) { 'sound' })) | Where-Object { $_ }) -join '+'
                 if (-not $how) { $how = 'log only' }
-                $script:HeaderNotifyCache = @{ Key = $cacheKey; Active = $nActive; StopPending = $nStopPending; How = $how }
+                $script:HeaderNotifyCache = @{ Key = $cacheKey; Active = $nActive; StopPending = $nStopPending; RrPending = $nRrPending; How = $how }
             }
             if ($script:HeaderNotifyCache.Active -gt 0) {
                 $lines += Pad-Line (Get-AnsiString "   notify: $($script:HeaderNotifyCache.Active) tracked ($($script:HeaderNotifyCache.How))" -Color DarkGray) $Width
             }
             if ($script:HeaderNotifyCache.StopPending -gt 0) {
                 $lines += Pad-Line (Get-AnsiString "   STOP PENDING: $($script:HeaderNotifyCache.StopPending) upgraded DB(s) were STOPPED before - return to menu to stop" -Color Yellow) $Width
+            }
+            if ($script:HeaderNotifyCache.RrPending -gt 0) {
+                $lines += Pad-Line (Get-AnsiString "   RR PENDING: $($script:HeaderNotifyCache.RrPending) deleted read replica(s) saved for recreate (RDS -> Recreate Saved Read Replica)" -Color Yellow) $Width
             }
         } catch { Write-RdsIgnored $_ }
     }

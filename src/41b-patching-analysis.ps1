@@ -227,7 +227,15 @@ function global:Get-PatchingAnalysisRows {
         }
 
         $isRR = -not [string]::IsNullOrEmpty([string]$inst.ReadReplicaSourceDBInstanceIdentifier)
-        if ($isRR) { $comments.Add("RR of $($inst.ReadReplicaSourceDBInstanceIdentifier)") }
+        if ($isRR) { $comments.Add("RR of $($inst.ReadReplicaSourceDBInstanceIdentifier) - delete before BG, recreate after") }
+        $ownedRrs = @()
+        if ($inst.PSObject.Properties['ReadReplicaDBInstanceIdentifiers'] -and $inst.ReadReplicaDBInstanceIdentifiers) {
+            $ownedRrs += @($inst.ReadReplicaDBInstanceIdentifiers | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+        }
+        if ($inst.PSObject.Properties['ReadReplicaDBClusterIdentifiers'] -and $inst.ReadReplicaDBClusterIdentifiers) {
+            $ownedRrs += @($inst.ReadReplicaDBClusterIdentifiers | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+        }
+        if ($ownedRrs.Count -gt 0) { $comments.Add("Has RR: $($ownedRrs -join ', ') - delete before BG, recreate after") }
         if ($greenOf.ContainsKey($id)) { $comments.Add("BG deployment exists: green $($greenOf[$id])") }
         if ($status -and $status -notin 'available', 'stopped') { $comments.Add("status: $status") }
 

@@ -17,7 +17,7 @@ $script:BGWatcherJobTimeoutSeconds = 600
 $script:BGWatcherAbandonedJobs = New-Object System.Collections.Generic.List[object]
 $script:BGNotifySoundJobs = New-Object System.Collections.Generic.List[object]
 $script:BGNotifiedIds = @{}
-$script:BGTrackerSuccessStatuses = @('AVAILABLE', 'SWITCHOVER_COMPLETED', 'UPGRADE_COMPLETED')
+$script:BGTrackerSuccessStatuses = @('AVAILABLE', 'SWITCHOVER_COMPLETED', 'UPGRADE_COMPLETED', 'REPLICA_READY')
 $script:BGTrackerErrorStatuses = @('INVALID_CONFIGURATION', 'SWITCHOVER_FAILED', 'FAILED')
 $script:BGTrackerIntervalChoices = @(30, 60, 120, 300)
 $script:BGToastAppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
@@ -720,7 +720,7 @@ function Get-BGWatcherJobScript {
             try {
                 if ([string]::IsNullOrWhiteSpace([string]$it.Profile)) {
                     $res.Error = 'No AWS profile recorded for this tracked item.'
-                } elseif ($kind -eq 'ENGINE_UPGRADE') {
+                } elseif ($kind -eq 'ENGINE_UPGRADE' -or $kind -eq 'READ_REPLICA_CREATE') {
                     $ra = @('--profile', [string]$it.Profile, '--output', 'json', '--no-cli-pager')
                     if ($it.Region) { $ra += @('--region', [string]$it.Region) }
                     $tgtVer = ([string]$it.TargetVersion).Trim()
@@ -840,6 +840,9 @@ function Get-BGWatcherJobScript {
                                     } elseif ($st -match $errStatusRx) {
                                         $res.Status = 'FAILED'
                                         $res.Detail = "DB instance status is '$st' (version: $curVer)"
+                                    } elseif ($kind -eq 'READ_REPLICA_CREATE') {
+                                        if ($st -eq 'available') { $res.Status = 'REPLICA_READY' }
+                                        else { $res.Status = $st.ToUpperInvariant() }
                                     } elseif ($curVer -eq $tgtVer -and $st -eq 'available') {
                                         $res.Status = 'UPGRADE_COMPLETED'
                                     } elseif ($st -eq 'available' -and $curVer -ne $tgtVer -and -not $pendVer) {
