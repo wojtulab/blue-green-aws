@@ -112,29 +112,14 @@ function Show-Instance-Details {
 
     $storParts = @()
     if ($Instance.StorageType) { $storParts += [string]$Instance.StorageType }
-    if ($Instance.AllocatedStorage) {
-        $maxStr = if ($Instance.PSObject.Properties['MaxAllocatedStorage'] -and $Instance.MaxAllocatedStorage) { " (max $($Instance.MaxAllocatedStorage) GiB)" } else { '' }
-        $storParts += "$($Instance.AllocatedStorage) GiB$maxStr"
-    }
-    if ($Instance.PSObject.Properties['Iops'] -and $Instance.Iops) { $storParts += "$($Instance.Iops) IOPS" }
-    if ($Instance.PSObject.Properties['StorageThroughput'] -and $Instance.StorageThroughput) { $storParts += "$($Instance.StorageThroughput) MiB/s" }
-    if ($Instance.StorageEncrypted -eq $true) { $storParts += 'Encrypted' }
-    $storageDisplay = if ($storParts.Count -gt 0) { $storParts -join ', ' } else { 'N/A' }
+    if ($Instance.AllocatedStorage) { $storParts += "$($Instance.AllocatedStorage) GiB" }
+    $storageBase = if ($storParts.Count -gt 0) { $storParts -join ', ' } else { 'N/A' }
     $storOpt = if ($Instance.PSObject.Properties['IsStorageConfigUpgradeAvailable'] -and $Instance.IsStorageConfigUpgradeAvailable -eq $true) { 'Available' } else { 'No' }
-
-    $delProt = if ($Instance.DeletionProtection -eq $true) { 'ON' } else { 'OFF' }
-    $backupRet = if ($null -ne $Instance.BackupRetentionPeriod) { "$($Instance.BackupRetentionPeriod)d" } else { 'N/A' }
-    $maintWin = if ($Instance.PreferredMaintenanceWindow) { [string]$Instance.PreferredMaintenanceWindow } else { 'N/A' }
-    $autoMinor = if ($Instance.AutoMinorVersionUpgrade -eq $true) { 'ON' } else { 'OFF' }
-    $caCert = if ($Instance.PSObject.Properties['CACertificateIdentifier'] -and $Instance.CACertificateIdentifier) { [string]$Instance.CACertificateIdentifier } else { 'N/A' }
+    $storageDisplay = "$storageBase | Storage Optimization: $storOpt"
 
     Write-Host "HA / AZ:         $azDisplay" -ForegroundColor White
     Write-Host "VPC / Subnet:    $vpcDisplay" -ForegroundColor White
-    Write-Host "Storage:         $storageDisplay" -ForegroundColor White
-    if ($storOpt -eq 'Available') { Write-Host "Storage Optim.:  Available" -ForegroundColor Yellow }
-    Write-Host "Deletion Prot.:  $delProt" -ForegroundColor $(if ($delProt -eq 'ON') { 'Green' } else { 'Yellow' })
-    Write-Host "Backup / Maint:  Retention $backupRet | Window: $maintWin | AutoMinor: $autoMinor" -ForegroundColor Gray
-    Write-Host "CA Certificate:  $caCert" -ForegroundColor Gray
+    Write-Host "Storage:         $storageDisplay" -ForegroundColor $(if ($storOpt -eq 'Available') { 'Yellow' } else { 'White' })
 
     # Read Replicas (both directions)
     $ownedReplicas = @()
@@ -177,13 +162,8 @@ function Show-Instance-Details {
         PendingChanges       = $pendingModsDisplay
         HA_AZ                = $azDisplay
         VPC_Subnet           = $vpcDisplay
-        Storage              = $storageDisplay
+        Storage              = $storageBase
         StorageOptimization  = $storOpt
-        DeletionProtection   = $delProt
-        BackupRetention      = $backupRet
-        MaintenanceWindow    = $maintWin
-        AutoMinorUpgrade     = $autoMinor
-        CACertificate        = $caCert
         ReadReplicas         = $ownedReplicasDisplay
         ReplicaLag           = $replicaLagDisplay
     }
