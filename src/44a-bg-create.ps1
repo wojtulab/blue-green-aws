@@ -208,11 +208,11 @@ function New-BGDeployment-Interactive {
         if ($r.Action -ne 'OK') { return }
         $plan.TargetParameterGroup = $r.Name
         Write-Host "Parameter Group Selected: $(if ($r.Name) { $r.Name } else { 'Default' })" -ForegroundColor Green
-        if ($plan.IsAurora -and -not (Confirm-BGCreateGroupDrop -SourcePG $plan.CurrentClusterParameterGroup -TargetPG $plan.TargetClusterParameterGroup -Family $plan.TargetFamily -What 'cluster parameter group' -Cluster)) {
+        if ($plan.IsAurora -and -not (Confirm-BGCreateGroupDrop -SourcePG $plan.CurrentClusterParameterGroup -TargetPG $plan.TargetClusterParameterGroup -Family $plan.TargetFamily -SourceFamily $plan.CurrentFamily -What 'cluster parameter group' -Cluster)) {
             Write-Host "  Cancelled - nothing created." -ForegroundColor Yellow
             return
         }
-        if (-not (Confirm-BGCreateGroupDrop -SourcePG $plan.CurrentParameterGroup -TargetPG $plan.TargetParameterGroup -Family $plan.TargetFamily -What 'parameter group')) {
+        if (-not (Confirm-BGCreateGroupDrop -SourcePG $plan.CurrentParameterGroup -TargetPG $plan.TargetParameterGroup -Family $plan.TargetFamily -SourceFamily $plan.CurrentFamily -What 'parameter group')) {
             Write-Host "  Cancelled - nothing created." -ForegroundColor Yellow
             return
         }
@@ -408,6 +408,12 @@ function global:Test-BGDeploymentPreflight {
             $bgKind = Get-AwsErrorKind $_
         }
 
+        $isAurora = $false
+        $isPostgres = $false
+        $isAuroraMySql = $false
+        $srcGrp = $null
+        $isMajorTarget = $false
+
         if ($inst) {
             $engine = "$($inst.Engine)".Trim().ToLowerInvariant()
             $clusterId = "$($inst.DBClusterIdentifier)".Trim()
@@ -602,32 +608,31 @@ function global:Test-BGDeploymentPreflight {
             if ($isPostgres -or $isAuroraMySql) {
                 $pName = if ($isPostgres) { 'rds.logical_replication' } else { 'binlog_format' }
                 try {
-                    $grp = $null
                     if ($isAurora) {
-                        if ($cluster) { $grp = [string]$cluster.DBClusterParameterGroup }
+                        if ($cluster) { $srcGrp = [string]$cluster.DBClusterParameterGroup }
                     } else {
                         $pg0 = @(@($inst.DBParameterGroups) | Where-Object { $_ -and $_.DBParameterGroupName })[0]
-                        if ($pg0) { $grp = [string]$pg0.DBParameterGroupName }
+                        if ($pg0) { $srcGrp = [string]$pg0.DBParameterGroupName }
                     }
-                    if (-not $grp) {
+                    if (-not $srcGrp) {
                         $why = if ($clusterKind) { $clusterKind } else { 'parameter group unknown' }
                         $results.Add((New-BGPreflightResult $pName 'WARN' "could not verify ($why)"))
                     } else {
-                        $val = Get-BGPreflightParameterValue -Group $grp -Parameter $pName -Cluster:$isAurora
+                        $val = Get-BGPreflightParameterValue -Group $srcGrp -Parameter $pName -Cluster:$isAurora
                         $kindOfGroup = if ($isAurora) { 'DB cluster parameter group' } else { 'DB parameter group' }
                         if ($isPostgres) {
                             if (@('1', 'on') -contains $val) {
-                                $results.Add((New-BGPreflightResult $pName 'PASS' "$val in '$grp'"))
+                                $results.Add((New-BGPreflightResult $pName 'PASS' "$val in '$srcGrp'"))
                             } else {
                                 $shown = if ($val) { "'$val'" } else { 'not set (default 0)' }
-                                $results.Add((New-BGPreflightResult $pName 'FAIL' "$shown in '$grp' - set rds.logical_replication = 1 in a custom $kindOfGroup (default groups cannot be changed) and reboot the source"))
+                                $results.Add((New-BGPreflightResult $pName 'FAIL' "$shown in '$srcGrp' - set rds.logical_replication = 1 in a custom $kindOfGroup (default groups cannot be changed) and reboot the source"))
                             }
                         } else {
                             if ($val -and $val -ne 'OFF') {
-                                $results.Add((New-BGPreflightResult $pName 'PASS' "binary logging on ($val) in '$grp'"))
+                                $results.Add((New-BGPreflightResult $pName 'PASS' "binary logging on ($val) in '$srcGrp'"))
                             } else {
                                 $shown = if ($val) { "'$val'" } else { 'not set (default OFF)' }
-                                $results.Add((New-BGPreflightResult $pName 'FAIL' "binary logging is off ($shown) in '$grp' - set binlog_format (e.g. ROW) in a custom $kindOfGroup and reboot the writer"))
+                                $results.Add((New-BGPreflightResult $pName 'FAIL' "binary logging is off ($shown) in '$srcGrp' - set binlog_format (e.g. ROW) in a custom $kindOfGroup and reboot the writer"))
                             }
                         }
                     }
@@ -647,7 +652,8 @@ function global:Test-BGDeploymentPreflight {
                         $valid = @(@($info.ValidUpgradeTarget) | Where-Object { $_ -and $_.EngineVersion })
                         $hit = @($valid | Where-Object { [string]$_.EngineVersion -eq $TargetEngineVersion })[0]
                         if ($hit) {
-                            $major = if ($hit.IsMajorVersionUpgrade -eq $true) { ' (major upgrade)' } else { '' }
+                            $isMajorTarget = ($hit.IsMajorVersionUpgrade -eq $true)
+                            $major = if ($isMajorTarget) { ' (major upgrade)' } else { '' }
                             $results.Add((New-BGPreflightResult 'Target engine version' 'PASS' "$curVer -> $TargetEngineVersion$major"))
                         } else {
                             $list = @($valid | Get-SortedEngineVersions -Property EngineVersion | ForEach-Object { [string]$_.EngineVersion })
@@ -667,6 +673,40 @@ function global:Test-BGDeploymentPreflight {
         }
         if ($TargetClusterParameterGroupName) {
             $results.Add((Get-BGPreflightGroupFamilyResult -Name $TargetClusterParameterGroupName -ExpectedFamily $TargetFamily -Cluster))
+        }
+
+        # Replication prerequisites in the target (Green) parameter group when it differs from source
+        if ($inst -and ($isPostgres -or $isAuroraMySql)) {
+            $tgtGrpCheckName = if ($isAurora) { 'Target cluster param group' } else { 'Target parameter group' }
+            $tgtGrpFailed = (@($results | Where-Object { $_.Check -eq $tgtGrpCheckName -and $_.Status -eq 'FAIL' }).Count -gt 0)
+            $tgtGrp = if ($isAurora) { $TargetClusterParameterGroupName } else { $TargetParameterGroupName }
+            if (-not $tgtGrp -and $isMajorTarget -and $TargetFamily) {
+                $tgtGrp = "default.$TargetFamily"
+            }
+            if (-not $tgtGrpFailed -and $tgtGrp -and ($tgtGrp -ine $srcGrp)) {
+                $pName = if ($isPostgres) { 'rds.logical_replication' } else { 'binlog_format' }
+                $kindOfGroup = if ($isAurora) { 'DB cluster parameter group' } else { 'DB parameter group' }
+                try {
+                    $tVal = Get-BGPreflightParameterValue -Group $tgtGrp -Parameter $pName -Cluster:$isAurora
+                    if ($isPostgres) {
+                        if (@('1', 'on') -contains $tVal) {
+                            $results.Add((New-BGPreflightResult "Target $pName" 'PASS' "$tVal in '$tgtGrp'"))
+                        } else {
+                            $tShown = if ($tVal) { "'$tVal'" } else { 'not set (default 0)' }
+                            $results.Add((New-BGPreflightResult "Target $pName" 'FAIL' "$tShown in '$tgtGrp' - set rds.logical_replication = 1 in a custom target $kindOfGroup (default groups cannot be changed)"))
+                        }
+                    } else {
+                        if ($tVal -and $tVal -ne 'OFF') {
+                            $results.Add((New-BGPreflightResult "Target $pName" 'PASS' "binary logging on ($tVal) in '$tgtGrp'"))
+                        } else {
+                            $tShown = if ($tVal) { "'$tVal'" } else { 'not set (default OFF)' }
+                            $results.Add((New-BGPreflightResult "Target $pName" 'FAIL' "binary logging is off ($tShown) in '$tgtGrp' - set binlog_format (e.g. ROW) in a custom target $kindOfGroup"))
+                        }
+                    }
+                } catch {
+                    $results.Add((New-BGPreflightResult "Target $pName" 'WARN' "could not verify ($(Get-AwsErrorKind $_))"))
+                }
+            }
         }
 
         # Deployment name: valid and unique

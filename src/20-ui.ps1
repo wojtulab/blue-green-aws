@@ -198,6 +198,7 @@ function global:Show-Menu {
     }.GetNewClosure()
 
     # Footer logic
+    $capturedMaxSel = $MaxSelectionCount
     $footerLogic = {
         param($MultiSelect)
         $lines = @()
@@ -213,8 +214,10 @@ function global:Show-Menu {
             $parts += "F1 Change client"
             $lines += Get-AnsiString ($parts -join ' | ') -Color DarkGray
         }
-        if ($MultiSelect) {
-             $lines += Get-AnsiString "UP/DOWN/PgUp/PgDn: Navigate | SPACE: Toggle | ENTER: Confirm | Type to Filter | ESC: Back" -Color DarkGray
+        if ($MultiSelect -and $capturedMaxSel -eq 1) {
+            $lines += Get-AnsiString "UP/DOWN/PgUp/PgDn: Navigate | ENTER/SPACE: Select | Type to Filter | ESC: Back" -Color DarkGray
+        } elseif ($MultiSelect) {
+            $lines += Get-AnsiString "UP/DOWN/PgUp/PgDn: Navigate | SPACE: Toggle | ENTER: Confirm | Type to Filter | ESC: Back" -Color DarkGray
         } elseif ($capturedEnable) {
             $lines += Get-AnsiString "UP/DOWN/PgUp/PgDn: Navigate | ENTER: Select | Type to Filter | ESC: Back" -Color DarkGray
         } else {
@@ -268,6 +271,7 @@ function global:Invoke-InteractiveViewportSelection {
     $searchString = ""
     $currentIndex = 0
     $windowStart = 0
+    $spaceToggled = $false
 
     # Store indices of selected items (Hash Set for O(1) lookup)
     $selectedIndices = New-Object System.Collections.Generic.HashSet[int]
@@ -396,9 +400,9 @@ function global:Invoke-InteractiveViewportSelection {
                 if ($wItem.Color) { $fg = $wItem.Color }
 
                 if ($isHighlighted) {
-                    # Cyan FG on DarkGray (Bright Black) BG
-                    $fgCode = "$($global:ESC)[36m"
-                    $bgCode = "$($global:ESC)[100m"
+                    # Black FG on Bright Cyan BG for high contrast across terminal themes
+                    $fgCode = "$($global:ESC)[30m"
+                    $bgCode = "$($global:ESC)[106m"
                     $lineAnsi = "$fgCode$bgCode$rawLabel$($global:ANSI.Reset)"
                 } elseif ($isSelected) {
                     if ($wItem.Color) {
@@ -476,6 +480,10 @@ function global:Invoke-InteractiveViewportSelection {
             13 { # Enter
                 if ($MultiSelect) {
                     try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
+                    if ($MaxSelectionCount -eq 1 -and -not $spaceToggled -and $wrappedItems.Count -gt 0) {
+                        $res = @([int]$wrappedItems[$currentIndex].OriginalIndex)
+                        return ,$res
+                    }
                     $res = @($selectedIndices)
                     return ,$res
                 } else {
@@ -489,6 +497,7 @@ function global:Invoke-InteractiveViewportSelection {
             }
             32 { # Space
                 if ($MultiSelect -and $wrappedItems.Count -gt 0) {
+                    $spaceToggled = $true
                     $sel = $wrappedItems[$currentIndex]
                     $oid = $sel.OriginalIndex
                     if ($selectedIndices.Contains($oid)) {

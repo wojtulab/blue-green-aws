@@ -409,15 +409,24 @@ function global:Read-BGCreateManualParameterGroup {
 function global:Confirm-BGCreateGroupDrop {
     <#
     .DESCRIPTION
-    W-9 (DBO-2): the source uses its own (custom) group and the target would get the AWS default group, so
-    its settings do not come along. Shows how many parameters differ (effective values, Get-ParamGroupDiff)
-    and asks for the word DEFAULT. Returns $true when the wizard may go on.
+    W-9 (DBO-2): the source uses its own (custom) group and the target would get an AWS default group, so
+    its settings do not come along. Same-family deployments with 'Default' ($TargetPG empty) keep the
+    source's custom group automatically in AWS and do not warn. Shows how many parameters differ (effective
+    values, Get-ParamGroupDiff) and asks for the word DEFAULT. Returns $true when the wizard may go on.
     #>
-    param([string]$SourcePG, [string]$TargetPG, [string]$Family, [string]$What, [switch]$Cluster)
-    if ([string]::IsNullOrWhiteSpace($SourcePG) -or $SourcePG -like 'default.*' -or -not [string]::IsNullOrWhiteSpace($TargetPG)) { return $true }
+    param([string]$SourcePG, [string]$TargetPG, [string]$Family, [string]$SourceFamily, [string]$What, [switch]$Cluster)
+    if ([string]::IsNullOrWhiteSpace($SourcePG) -or $SourcePG -like 'default.*') { return $true }
+    $targetEmpty = [string]::IsNullOrWhiteSpace($TargetPG)
+    $targetIsDefault = (-not $targetEmpty) -and ($TargetPG -like 'default.*')
+    if (-not $targetEmpty -and -not $targetIsDefault) { return $true }
+    $sameFamily = (-not [string]::IsNullOrWhiteSpace($SourceFamily)) -and (-not [string]::IsNullOrWhiteSpace($Family)) -and ($SourceFamily -ieq $Family)
+    if ($targetEmpty -and $sameFamily) {
+        Write-Host "  Same family ($Family): AWS will reuse source $What '$SourcePG' on Green." -ForegroundColor DarkCyan
+        return $true
+    }
     $count = '?'
     try {
-        $defaultName = "default.$Family"
+        $defaultName = if ($targetIsDefault) { $TargetPG } else { "default.$Family" }
         $diff = @(Get-ParamGroupDiff -SourceParams (Get-ParamGroupEffectiveParameters -Name $SourcePG -Cluster:$Cluster) -TargetParams (Get-ParamGroupEffectiveParameters -Name $defaultName -Cluster:$Cluster))
         $count = $diff.Count
     } catch { $count = '?' }
@@ -442,12 +451,11 @@ function global:Select-BGCreateParameterGroup {
         Write-Log "Could not determine the parameter group family automatically." -ForegroundColor Yellow
         return (Read-BGCreateManualParameterGroup -What $what.ToLowerInvariant())
     }
-    $force = $false
     while ($true) {
         Write-Log "Fetching $($what.ToLowerInvariant())s for family $Family..." -ForegroundColor Green
         $pgs = $null
         try {
-            $pgs = @(Get-ParameterGroupsByFamily -Family $Family -Cluster:$Cluster -Force:$force)
+            $pgs = @(Get-ParameterGroupsByFamily -Family $Family -Cluster:$Cluster -Force)
         } catch {
             Write-Log "Could not list $($what.ToLowerInvariant())s ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
             return (Read-BGCreateManualParameterGroup -What $what.ToLowerInvariant())
@@ -470,7 +478,7 @@ function global:Select-BGCreateParameterGroup {
         $title = if ($CurrentName) { "Select $what (Family: $Family | Current: $CurrentName)" } else { "Select $what (Family: $Family)" }
         $raw = Show-Menu -Title $title -Options $opts -EnableFilter -MultiSelect -MaxSelectionCount 1 -InitialSelection @($init)
         $res = Resolve-MenuResult -Result $raw -Count $opts.Count -MultiSelect
-        if ($res.Action -eq 'Refresh') { $force = $true; continue }
+        if ($res.Action -eq 'Refresh') { continue }
         if ($res.Action -ne 'Selected') { $out.Action = $res.Action; return $out }
         $idx = if (@($res.Indices).Count -gt 0) { [int]@($res.Indices)[0] } else { 0 }
         if ($idx -ge 1) { $out.Name = [string]$opts[$idx].Value }

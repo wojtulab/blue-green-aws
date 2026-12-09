@@ -226,6 +226,10 @@ function Clear-InstanceCache {
     }
 }
 
+function global:Clear-ParameterGroupCache {
+    $script:ParameterGroupCache = @{}
+}
+
 function Start-InstanceCacheWarmJob {
     $key = Get-SessionCacheKey
     $age = if ($global:RDSInstancesCacheTime -and $global:RDSInstancesCacheKey -eq $key) { ((Get-Date) - $global:RDSInstancesCacheTime).TotalSeconds } else { 9999 }

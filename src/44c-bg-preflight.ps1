@@ -98,19 +98,22 @@ function global:Get-BGPreflightAutoFixableIssues {
     <#
     .DESCRIPTION
     Inspects pre-flight FAIL rows and returns the subset that can be fixed automatically in AWS:
-      - rds.logical_replication (PostgreSQL / Aurora PostgreSQL -> set = 1 in custom PG + reboot)
-      - binlog_format (Aurora MySQL -> set = ROW in custom cluster PG + reboot)
-      - Parameter <name> below minimum (raise in custom PG + reboot)
-      - Parameter apply status (pending-reboot -> reboot source)
+      - Source: rds.logical_replication (= 1), binlog_format (= ROW), replication numeric params,
+        Parameter apply status (pending-reboot -> reboot source)
+      - Target (Green): Target rds.logical_replication (= 1), Target binlog_format (= ROW)
     #>
     param([object[]]$Results)
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($r in @($Results | Where-Object { $_ -and $_.Status -eq 'FAIL' })) {
         $chk = [string]$r.Check
         if ($chk -eq 'rds.logical_replication') {
-            $out.Add([PSCustomObject]@{ Kind = 'Param'; Check = $chk; Parameter = 'rds.logical_replication'; Value = '1'; ApplyMethod = 'pending-reboot' })
+            $out.Add([PSCustomObject]@{ Kind = 'Param'; Scope = 'Source'; Check = $chk; Parameter = 'rds.logical_replication'; Value = '1'; ApplyMethod = 'pending-reboot' })
         } elseif ($chk -eq 'binlog_format') {
-            $out.Add([PSCustomObject]@{ Kind = 'Param'; Check = $chk; Parameter = 'binlog_format'; Value = 'ROW'; ApplyMethod = 'pending-reboot' })
+            $out.Add([PSCustomObject]@{ Kind = 'Param'; Scope = 'Source'; Check = $chk; Parameter = 'binlog_format'; Value = 'ROW'; ApplyMethod = 'pending-reboot' })
+        } elseif ($chk -eq 'Target rds.logical_replication') {
+            $out.Add([PSCustomObject]@{ Kind = 'Param'; Scope = 'Target'; Check = $chk; Parameter = 'rds.logical_replication'; Value = '1'; ApplyMethod = 'pending-reboot' })
+        } elseif ($chk -eq 'Target binlog_format') {
+            $out.Add([PSCustomObject]@{ Kind = 'Param'; Scope = 'Target'; Check = $chk; Parameter = 'binlog_format'; Value = 'ROW'; ApplyMethod = 'pending-reboot' })
         } elseif ($chk -match '^Parameter (max_replication_slots|max_wal_senders|max_logical_replication_workers|max_worker_processes)$') {
             $pName = $Matches[1]
             $minVal = '10'
@@ -118,9 +121,9 @@ function global:Get-BGPreflightAutoFixableIssues {
                 $parsedMin = [int]$Matches[1]
                 $minVal = [string]([math]::Max($parsedMin, 1))
             }
-            $out.Add([PSCustomObject]@{ Kind = 'Param'; Check = $chk; Parameter = $pName; Value = $minVal; ApplyMethod = 'pending-reboot' })
+            $out.Add([PSCustomObject]@{ Kind = 'Param'; Scope = 'Source'; Check = $chk; Parameter = $pName; Value = $minVal; ApplyMethod = 'pending-reboot' })
         } elseif ($chk -eq 'Parameter apply status') {
-            $out.Add([PSCustomObject]@{ Kind = 'Reboot'; Check = $chk; Parameter = $null; Value = $null; ApplyMethod = $null })
+            $out.Add([PSCustomObject]@{ Kind = 'Reboot'; Scope = 'Source'; Check = $chk; Parameter = $null; Value = $null; ApplyMethod = $null })
         }
     }
     return $out.ToArray()
@@ -230,12 +233,75 @@ function Wait-BGPreflightSourceReady {
     return $false
 }
 
+function Invoke-BGPreflightEnsureCustomGroup {
+    <#
+    .DESCRIPTION
+    Creates (or reuses) a custom DB / cluster parameter group in $Family (when -CreateIfMissing is set)
+    and applies $ParamSpecs. Clears the parameter group cache after creating a new group.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GroupName,
+        [string]$Family = '',
+        [Parameter(Mandatory = $true)][string]$SourceId,
+        [string[]]$ParamSpecs = @(),
+        [string]$ParamDesc = '',
+        [switch]$IsAurora,
+        [switch]$CreateIfMissing
+    )
+    $grpLabel = if ($IsAurora) { 'DB cluster parameter group' } else { 'DB parameter group' }
+    if ($CreateIfMissing) {
+        $pgExists = $false
+        try {
+            $existingPgs = @(Get-ParameterGroupsByFamily -Family $Family -Cluster:$IsAurora -Force)
+            if (@($existingPgs | Where-Object { [string]$_.DBParameterGroupName -ieq $GroupName }).Count -gt 0) {
+                $pgExists = $true
+            }
+        } catch { Write-RdsIgnored $_ }
+
+        if ($pgExists) {
+            Write-Host "  Reusing existing custom $grpLabel '$GroupName' (family '$Family')." -ForegroundColor Cyan
+        } else {
+            $createPgArgs = if ($IsAurora) {
+                @('rds', 'create-db-cluster-parameter-group', '--db-cluster-parameter-group-name', $GroupName, '--db-parameter-group-family', $Family, '--description', "Custom cluster PG for Blue/Green ($SourceId)", '--profile', $global:AWSProfile)
+            } else {
+                @('rds', 'create-db-parameter-group', '--db-parameter-group-name', $GroupName, '--db-parameter-group-family', $Family, '--description', "Custom PG for Blue/Green ($SourceId)", '--profile', $global:AWSProfile)
+            }
+            Write-Host "  Creating custom $grpLabel '$GroupName' (family '$Family')..." -ForegroundColor Cyan
+            try {
+                Invoke-AWS-WithRetry -Arguments $createPgArgs | Out-Null
+                Clear-ParameterGroupCache
+            } catch {
+                Write-Host "  ERROR creating $grpLabel '$GroupName' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
+                return $false
+            }
+        }
+    }
+
+    if ($ParamSpecs.Count -gt 0) {
+        $modPgArgs = if ($IsAurora) {
+            @('rds', 'modify-db-cluster-parameter-group', '--db-cluster-parameter-group-name', $GroupName, '--parameters') + $ParamSpecs + @('--profile', $global:AWSProfile)
+        } else {
+            @('rds', 'modify-db-parameter-group', '--db-parameter-group-name', $GroupName, '--parameters') + $ParamSpecs + @('--profile', $global:AWSProfile)
+        }
+        Write-Host "  Updating '$GroupName': $ParamDesc..." -ForegroundColor Cyan
+        try {
+            Invoke-AWS-WithRetry -Arguments $modPgArgs | Out-Null
+        } catch {
+            Write-Host "  ERROR modifying $grpLabel '$GroupName' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
+            return $false
+        }
+    }
+    return $true
+}
+
 function global:Invoke-BGPreflightAutoFix {
     <#
     .DESCRIPTION
-    Offers to automatically remediate fixable Blue/Green pre-flight failures (e.g. rds.logical_replication=0
-    in a default or custom parameter group, binlog_format=OFF, or pending-reboot), waits for modify + reboot
-    until 'available' and 'in-sync', and returns @{ Fixed = $true|$false; RefreshedSource = $inst }.
+    Offers to automatically remediate fixable Blue/Green pre-flight failures on BOTH source (Blue) and
+    destination (Green) parameter groups (e.g. rds.logical_replication=0, binlog_format=OFF, pending-reboot).
+    When source changes are needed, attaches/modifies + reboots source and waits until 'available' and
+    'in-sync'. When only the Green target PG needs fixing, applies it without rebooting the source.
+    Returns @{ Fixed = $true|$false; RefreshedSource = $inst }.
     #>
     param(
         [Parameter(Mandatory = $true)][object[]]$Results,
@@ -247,20 +313,24 @@ function global:Invoke-BGPreflightAutoFix {
     $issues = @(Get-BGPreflightAutoFixableIssues -Results $Results)
     if ($issues.Count -eq 0) { return $noFix }
 
-    $paramIssues = @($issues | Where-Object { $_.Kind -eq 'Param' })
-    $needParamChange = ($paramIssues.Count -gt 0)
+    $srcIssues = @($issues | Where-Object { $_.Scope -eq 'Source' })
+    $srcParamIssues = @($srcIssues | Where-Object { $_.Kind -eq 'Param' })
+    $tgtParamIssues = @($issues | Where-Object { $_.Scope -eq 'Target' -and $_.Kind -eq 'Param' })
+    $needSrcFix = ($srcIssues.Count -gt 0)
+    $needSrcParam = ($srcParamIssues.Count -gt 0)
+    $needTgtFix = ($tgtParamIssues.Count -gt 0)
     $isAurora = [bool]$Plan.IsAurora
     $sourceId = [string]$Plan.SourceId
 
-    # Determine current source parameter group, cluster members (if Aurora), and engine family
-    $curPg = ''
+    # Determine current source parameter group, cluster members (if Aurora), and engine families
+    $curSrcPg = ''
     $clusterMembers = @()
     if ($isAurora) {
         try {
             $cResp = Invoke-AwsJson -Arguments @('rds', 'describe-db-clusters', '--db-cluster-identifier', $sourceId, '--profile', $global:AWSProfile)
             $cl = if ($cResp -and $cResp.DBClusters) { @($cResp.DBClusters)[0] } else { $null }
             if ($cl) {
-                $curPg = [string]$cl.DBClusterParameterGroup
+                $curSrcPg = [string]$cl.DBClusterParameterGroup
                 $clusterMembers = @($cl.DBClusterMembers | Where-Object { $_ -and $_.DBInstanceIdentifier } | ForEach-Object { [string]$_.DBInstanceIdentifier })
             }
         } catch {
@@ -268,142 +338,182 @@ function global:Invoke-BGPreflightAutoFix {
         }
     } else {
         $pg0 = @($SourceInstance.DBParameterGroups | Where-Object { $_ -and $_.DBParameterGroupName }) | Select-Object -First 1
-        if ($pg0) { $curPg = [string]$pg0.DBParameterGroupName }
+        if ($pg0) { $curSrcPg = [string]$pg0.DBParameterGroupName }
     }
-    $isDefaultPg = [bool]($curPg -match '^default\.')
-    $family = if ($Plan.CurrentFamily) { [string]$Plan.CurrentFamily } else { Resolve-BGCreateTargetFamily -Engine ([string]$Plan.Engine) -Version ([string]$Plan.CurrentVersion) }
-    if ($needParamChange -and $isDefaultPg -and [string]::IsNullOrWhiteSpace($family)) {
-        Write-Host "  Auto-fix skipped: could not determine engine parameter group family for '$($Plan.Engine) $($Plan.CurrentVersion)'." -ForegroundColor DarkGray
+    $isDefaultSrcPg = [bool]($curSrcPg -match '^default\.')
+    $srcFamily = if ($Plan.CurrentFamily) { [string]$Plan.CurrentFamily } else { Resolve-BGCreateTargetFamily -Engine ([string]$Plan.Engine) -Version ([string]$Plan.CurrentVersion) }
+    $tgtFamily = if ($Plan.TargetFamily) { [string]$Plan.TargetFamily } else { $srcFamily }
+    $sameFamily = (-not [string]::IsNullOrWhiteSpace($srcFamily)) -and (-not [string]::IsNullOrWhiteSpace($tgtFamily)) -and ($srcFamily -ieq $tgtFamily)
+
+    $curTgtPg = if ($isAurora) { [string]$Plan.TargetClusterParameterGroup } else { [string]$Plan.TargetParameterGroup }
+    $isDefaultOrEmptyTgtPg = ([string]::IsNullOrWhiteSpace($curTgtPg) -or ($curTgtPg -match '^default\.'))
+
+    if ($needSrcParam -and $isDefaultSrcPg -and [string]::IsNullOrWhiteSpace($srcFamily)) {
+        Write-Host "  Auto-fix skipped: could not determine source parameter group family for '$($Plan.Engine) $($Plan.CurrentVersion)'." -ForegroundColor DarkGray
+        return $noFix
+    }
+
+    # Decide Green target parameter group remediation:
+    # - FollowSource   : same family and Green uses default/source's old PG -> point Green to Source's fixed custom PG
+    # - ModifyExisting : Green already points to a distinct custom PG that failed Target check -> modify it in place
+    # - CreateNew      : Green uses default/empty PG in a different family (major upgrade) or no custom source PG -> create custom PG for Green
+    $tgtAction = 'None'
+    if ($needSrcParam -and $isDefaultSrcPg -and $sameFamily -and ($isDefaultOrEmptyTgtPg -or ($curTgtPg -ieq $curSrcPg))) {
+        $tgtAction = 'FollowSource'
+    } elseif ($needTgtFix) {
+        if (-not $isDefaultOrEmptyTgtPg -and ($curTgtPg -ine $curSrcPg)) {
+            $tgtAction = 'ModifyExisting'
+        } elseif ($sameFamily -and ($needSrcParam -or (-not $isDefaultSrcPg -and $curSrcPg))) {
+            $tgtAction = 'FollowSource'
+        } else {
+            $tgtAction = 'CreateNew'
+        }
+    }
+
+    if ($tgtAction -eq 'CreateNew' -and [string]::IsNullOrWhiteSpace($tgtFamily)) {
+        Write-Host "  Auto-fix skipped: could not determine Green target parameter group family." -ForegroundColor DarkGray
         return $noFix
     }
 
     $issueNames = (@($issues | ForEach-Object { $_.Check }) | Select-Object -Unique) -join ', '
-    $paramDesc = (@($paramIssues | ForEach-Object { "$($_.Parameter)=$($_.Value)" }) -join ', ')
-    $suggestedPg = if ($isDefaultPg) { New-BGCustomParamGroupName -SourceId $sourceId -Family $family } else { $curPg }
+    $srcParamDesc = (@($srcParamIssues | ForEach-Object { "$($_.Parameter)=$($_.Value)" }) -join ', ')
+    $tgtParamDesc = (@($tgtParamIssues | ForEach-Object { "$($_.Parameter)=$($_.Value)" }) -join ', ')
+    $suggestedSrcPg = if ($isDefaultSrcPg) { New-BGCustomParamGroupName -SourceId $sourceId -Family $srcFamily } else { $curSrcPg }
+    $suggestedTgtPg = if ($tgtAction -eq 'CreateNew') { New-BGCustomParamGroupName -SourceId $sourceId -Family $tgtFamily } else { $curTgtPg }
     $grpLabel = if ($isAurora) { 'DB cluster parameter group' } else { 'DB parameter group' }
 
     Write-Host ""
     Write-Host "Auto-fix available for pre-flight failure(s): $issueNames" -ForegroundColor Cyan
-    Write-Host "  WARNING: This operation will REBOOT '$sourceId' (causes brief downtime!)." -ForegroundColor Yellow
-    $stepNum = 1
-    if ($needParamChange -and $isDefaultPg) {
-        Write-Host "  $stepNum. Create (or reuse) custom $grpLabel '$suggestedPg' (family '$family')" -ForegroundColor Gray; $stepNum++
-        Write-Host "  $stepNum. Set $paramDesc (pending-reboot) in '$suggestedPg'" -ForegroundColor Gray; $stepNum++
-        Write-Host "  $stepNum. Attach '$suggestedPg' to '$sourceId' (--apply-immediately) and wait for 'available'" -ForegroundColor Gray; $stepNum++
-    } elseif ($needParamChange) {
-        Write-Host "  $stepNum. Set $paramDesc (pending-reboot) in custom $grpLabel '$curPg'" -ForegroundColor Gray; $stepNum++
+    if ($needSrcFix) {
+        Write-Host "  WARNING: This operation will REBOOT '$sourceId' (causes brief downtime!)." -ForegroundColor Yellow
+    } else {
+        Write-Host "  Note: Source '$sourceId' will NOT be rebooted (changes apply to the Green target $grpLabel only)." -ForegroundColor DarkCyan
     }
-    Write-Host "  $stepNum. Reboot '$sourceId' and wait until 'available' and 'in-sync'" -ForegroundColor Gray; $stepNum++
+    $stepNum = 1
+    if ($needSrcParam -and $isDefaultSrcPg) {
+        Write-Host "  $stepNum. Create (or reuse) custom source $grpLabel '$suggestedSrcPg' (family '$srcFamily')" -ForegroundColor Gray; $stepNum++
+        Write-Host "  $stepNum. Set $srcParamDesc (pending-reboot) in '$suggestedSrcPg'" -ForegroundColor Gray; $stepNum++
+        Write-Host "  $stepNum. Attach '$suggestedSrcPg' to '$sourceId' (--apply-immediately) and wait for 'available'" -ForegroundColor Gray; $stepNum++
+    } elseif ($needSrcParam) {
+        Write-Host "  $stepNum. Set $srcParamDesc (pending-reboot) in custom source $grpLabel '$curSrcPg'" -ForegroundColor Gray; $stepNum++
+    }
+    if ($tgtAction -eq 'FollowSource') {
+        Write-Host "  $stepNum. Update Green target $grpLabel to '$suggestedSrcPg' (matches source)" -ForegroundColor Gray; $stepNum++
+    } elseif ($tgtAction -eq 'ModifyExisting') {
+        Write-Host "  $stepNum. Set $tgtParamDesc (pending-reboot) in Green target $grpLabel '$curTgtPg'" -ForegroundColor Gray; $stepNum++
+    } elseif ($tgtAction -eq 'CreateNew') {
+        Write-Host "  $stepNum. Create (or reuse) custom Green target $grpLabel '$suggestedTgtPg' (family '$tgtFamily'), set $tgtParamDesc, and select it for Green" -ForegroundColor Gray; $stepNum++
+    }
+    if ($needSrcFix) {
+        Write-Host "  $stepNum. Reboot '$sourceId' and wait until 'available' and 'in-sync'" -ForegroundColor Gray; $stepNum++
+    }
     Write-Host "  $stepNum. Re-run pre-flight checks and continue Blue/Green creation" -ForegroundColor Gray
 
-    $ans = "$(Read-Host "Fix automatically in the background now (includes reboot)? (y/N)")".Trim()
+    $promptMsg = if ($needSrcFix) { 'Fix automatically in the background now (includes reboot)? (y/N)' } else { 'Fix Green target parameter group automatically now (no reboot)? (y/N)' }
+    $ans = "$(Read-Host $promptMsg)".Trim()
     if ($ans -notmatch '^(?i)(y|yes)$') { return $noFix }
 
     if (-not (Assert-WritableProfile 'Auto-fix Blue/Green pre-flight prerequisites')) { return $noFix }
-    if ((Get-ProfileEnvironmentClass) -eq 'PROD') {
+    if ($needSrcFix -and (Get-ProfileEnvironmentClass) -eq 'PROD') {
         if (-not (Confirm-CriticalAction -Action 'REBOOT' -Resources @($sourceId) -RequireResourceName)) {
             Write-Host "Auto-fix cancelled." -ForegroundColor Yellow
             return $noFix
         }
     }
 
-    $targetPg = $curPg
-    if ($needParamChange -and $isDefaultPg) {
-        $pgInput = "$(Read-Host "Custom $grpLabel name [Enter = '$suggestedPg']")".Trim()
-        $targetPg = if ($pgInput) { $pgInput } else { $suggestedPg }
-        if ($targetPg -match '^default\.') {
-            Write-Host "  ERROR: Cannot use a default parameter group ('$targetPg'). Auto-fix aborted." -ForegroundColor Red
-            return $noFix
-        }
-
-        # Check whether the chosen custom group already exists in this family
-        $pgExists = $false
-        try {
-            $existingPgs = @(Get-ParameterGroupsByFamily -Family $family -Cluster:$isAurora -Force)
-            if (@($existingPgs | Where-Object { [string]$_.DBParameterGroupName -ieq $targetPg }).Count -gt 0) {
-                $pgExists = $true
-            }
-        } catch { Write-RdsIgnored $_ }
-
-        if ($pgExists) {
-            Write-Host "  Reusing existing custom $grpLabel '$targetPg' (family '$family')." -ForegroundColor Cyan
-        } else {
-            $createPgArgs = if ($isAurora) {
-                @('rds', 'create-db-cluster-parameter-group', '--db-cluster-parameter-group-name', $targetPg, '--db-parameter-group-family', $family, '--description', "Custom cluster PG for Blue/Green ($sourceId)", '--profile', $global:AWSProfile)
-            } else {
-                @('rds', 'create-db-parameter-group', '--db-parameter-group-name', $targetPg, '--db-parameter-group-family', $family, '--description', "Custom PG for Blue/Green ($sourceId)", '--profile', $global:AWSProfile)
-            }
-            Write-Host "  Creating custom $grpLabel '$targetPg' (family '$family')..." -ForegroundColor Cyan
-            try {
-                Invoke-AWS-WithRetry -Arguments $createPgArgs | Out-Null
-            } catch {
-                Write-Host "  ERROR creating $grpLabel '$targetPg' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
+    # --- Step A: Source parameter group (create/reuse + modify + attach) ---
+    $srcTargetPg = $curSrcPg
+    if ($needSrcParam) {
+        if ($isDefaultSrcPg) {
+            $pgInput = "$(Read-Host "Custom $grpLabel name [Enter = '$suggestedSrcPg']")".Trim()
+            $srcTargetPg = if ($pgInput) { $pgInput } else { $suggestedSrcPg }
+            if ($srcTargetPg -match '^default\.') {
+                Write-Host "  ERROR: Cannot use a default parameter group ('$srcTargetPg'). Auto-fix aborted." -ForegroundColor Red
                 return $noFix
             }
         }
-    }
-
-    if ($needParamChange) {
-        $paramSpecs = @($paramIssues | ForEach-Object { "ParameterName=$($_.Parameter),ParameterValue=$($_.Value),ApplyMethod=$($_.ApplyMethod)" })
-        $modPgArgs = if ($isAurora) {
-            @('rds', 'modify-db-cluster-parameter-group', '--db-cluster-parameter-group-name', $targetPg, '--parameters') + $paramSpecs + @('--profile', $global:AWSProfile)
-        } else {
-            @('rds', 'modify-db-parameter-group', '--db-parameter-group-name', $targetPg, '--parameters') + $paramSpecs + @('--profile', $global:AWSProfile)
-        }
-        Write-Host "  Updating '$targetPg': $paramDesc..." -ForegroundColor Cyan
-        try {
-            Invoke-AWS-WithRetry -Arguments $modPgArgs | Out-Null
-        } catch {
-            Write-Host "  ERROR modifying $grpLabel '$targetPg' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
+        $srcSpecs = @($srcParamIssues | ForEach-Object { "ParameterName=$($_.Parameter),ParameterValue=$($_.Value),ApplyMethod=$($_.ApplyMethod)" })
+        if (-not (Invoke-BGPreflightEnsureCustomGroup -GroupName $srcTargetPg -Family $srcFamily -SourceId $sourceId -ParamSpecs $srcSpecs -ParamDesc $srcParamDesc -IsAurora:$isAurora -CreateIfMissing:$isDefaultSrcPg)) {
             return $noFix
         }
-    }
-
-    if ($needParamChange -and $targetPg -and ($targetPg -ine $curPg)) {
-        $attachArgs = if ($isAurora) {
-            @('rds', 'modify-db-cluster', '--db-cluster-identifier', $sourceId, '--db-cluster-parameter-group-name', $targetPg, '--apply-immediately', '--profile', $global:AWSProfile)
-        } else {
-            @('rds', 'modify-db-instance', '--db-instance-identifier', $sourceId, '--db-parameter-group-name', $targetPg, '--apply-immediately', '--profile', $global:AWSProfile)
-        }
-        Write-Host "  Attaching '$targetPg' to '$sourceId' (--apply-immediately)..." -ForegroundColor Cyan
-        try {
-            Invoke-AWS-WithRetry -Arguments $attachArgs | Out-Null
-        } catch {
-            Write-Host "  ERROR attaching '$targetPg' to '$sourceId' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
-            return $noFix
-        }
-        if (-not (Wait-BGPreflightSourceReady -SourceId $sourceId -IsAurora:$isAurora -PollSeconds $PollSeconds)) {
-            return $noFix
-        }
-        # Keep Green target parameter group aligned when same family and Green had no custom group or old default group
-        if ($Plan.TargetFamily -and $family -and ($Plan.TargetFamily -ieq $family)) {
-            if ($isAurora) {
-                if (-not $Plan.TargetClusterParameterGroup -or $Plan.TargetClusterParameterGroup -ieq $curPg) {
-                    $Plan.TargetClusterParameterGroup = $targetPg
-                    Write-Host "  Updated Green target cluster parameter group to '$targetPg'." -ForegroundColor DarkCyan
-                }
+        if ($srcTargetPg -and ($srcTargetPg -ine $curSrcPg)) {
+            $attachArgs = if ($isAurora) {
+                @('rds', 'modify-db-cluster', '--db-cluster-identifier', $sourceId, '--db-cluster-parameter-group-name', $srcTargetPg, '--apply-immediately', '--profile', $global:AWSProfile)
             } else {
-                if (-not $Plan.TargetParameterGroup -or $Plan.TargetParameterGroup -ieq $curPg) {
-                    $Plan.TargetParameterGroup = $targetPg
-                    Write-Host "  Updated Green target parameter group to '$targetPg'." -ForegroundColor DarkCyan
+                @('rds', 'modify-db-instance', '--db-instance-identifier', $sourceId, '--db-parameter-group-name', $srcTargetPg, '--apply-immediately', '--profile', $global:AWSProfile)
+            }
+            Write-Host "  Attaching '$srcTargetPg' to '$sourceId' (--apply-immediately)..." -ForegroundColor Cyan
+            try {
+                Invoke-AWS-WithRetry -Arguments $attachArgs | Out-Null
+            } catch {
+                Write-Host "  ERROR attaching '$srcTargetPg' to '$sourceId' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
+                return $noFix
+            }
+            if (-not $global:DryRun) {
+                if (-not (Wait-BGPreflightSourceReady -SourceId $sourceId -IsAurora:$isAurora -PollSeconds $PollSeconds)) {
+                    return $noFix
                 }
+            }
+            if ($isAurora) {
+                if ($Plan.PSObject.Properties['CurrentClusterParameterGroup']) { $Plan.CurrentClusterParameterGroup = $srcTargetPg }
+            } else {
+                if ($Plan.PSObject.Properties['CurrentParameterGroup']) { $Plan.CurrentParameterGroup = $srcTargetPg }
             }
         }
     }
 
-    # Reboot source so static parameters take effect and status becomes in-sync
-    $rebootTargets = if ($isAurora) {
-        if ($clusterMembers.Count -gt 0) { $clusterMembers } else { @([string]$Plan.InstanceId) }
-    } else {
-        @($sourceId)
-    }
-    foreach ($rt in $rebootTargets) {
-        Write-Host "  Rebooting '$rt' to apply parameter changes..." -ForegroundColor Yellow
-        try {
-            Invoke-AWS-WithRetry -Arguments @('rds', 'reboot-db-instance', '--db-instance-identifier', $rt, '--profile', $global:AWSProfile) | Out-Null
-        } catch {
-            Write-Host "  ERROR rebooting '$rt' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
+    # --- Step B: Green target parameter group (align / modify / create) ---
+    if ($tgtAction -eq 'FollowSource') {
+        $greenPg = $srcTargetPg
+        if ($greenPg) {
+            if ($isAurora) {
+                if ($Plan.PSObject.Properties['TargetClusterParameterGroup']) { $Plan.TargetClusterParameterGroup = $greenPg }
+                Write-Host "  Updated Green target cluster parameter group to '$greenPg'." -ForegroundColor DarkCyan
+            } else {
+                if ($Plan.PSObject.Properties['TargetParameterGroup']) { $Plan.TargetParameterGroup = $greenPg }
+                Write-Host "  Updated Green target parameter group to '$greenPg'." -ForegroundColor DarkCyan
+            }
+        }
+    } elseif ($tgtAction -eq 'ModifyExisting') {
+        $tgtSpecs = @($tgtParamIssues | ForEach-Object { "ParameterName=$($_.Parameter),ParameterValue=$($_.Value),ApplyMethod=$($_.ApplyMethod)" })
+        if (-not (Invoke-BGPreflightEnsureCustomGroup -GroupName $curTgtPg -Family $tgtFamily -SourceId $sourceId -ParamSpecs $tgtSpecs -ParamDesc $tgtParamDesc -IsAurora:$isAurora)) {
             return $noFix
+        }
+    } elseif ($tgtAction -eq 'CreateNew') {
+        $tgtInput = "$(Read-Host "Custom Green target $grpLabel name [Enter = '$suggestedTgtPg']")".Trim()
+        $greenPg = if ($tgtInput) { $tgtInput } else { $suggestedTgtPg }
+        if ($greenPg -match '^default\.') {
+            Write-Host "  ERROR: Cannot use a default parameter group ('$greenPg'). Auto-fix aborted." -ForegroundColor Red
+            return $noFix
+        }
+        $tgtSpecs = @($tgtParamIssues | ForEach-Object { "ParameterName=$($_.Parameter),ParameterValue=$($_.Value),ApplyMethod=$($_.ApplyMethod)" })
+        if (-not (Invoke-BGPreflightEnsureCustomGroup -GroupName $greenPg -Family $tgtFamily -SourceId $sourceId -ParamSpecs $tgtSpecs -ParamDesc $tgtParamDesc -IsAurora:$isAurora -CreateIfMissing)) {
+            return $noFix
+        }
+        if ($isAurora) {
+            if ($Plan.PSObject.Properties['TargetClusterParameterGroup']) { $Plan.TargetClusterParameterGroup = $greenPg }
+            Write-Host "  Updated Green target cluster parameter group to '$greenPg'." -ForegroundColor DarkCyan
+        } else {
+            if ($Plan.PSObject.Properties['TargetParameterGroup']) { $Plan.TargetParameterGroup = $greenPg }
+            Write-Host "  Updated Green target parameter group to '$greenPg'." -ForegroundColor DarkCyan
+        }
+    }
+
+    # --- Step C: Reboot source (only when source changes or pending-reboot require it) ---
+    if ($needSrcFix) {
+        $rebootTargets = if ($isAurora) {
+            if ($clusterMembers.Count -gt 0) { $clusterMembers } else { @([string]$Plan.InstanceId) }
+        } else {
+            @($sourceId)
+        }
+        foreach ($rt in $rebootTargets) {
+            Write-Host "  Rebooting '$rt' to apply parameter changes..." -ForegroundColor Yellow
+            try {
+                Invoke-AWS-WithRetry -Arguments @('rds', 'reboot-db-instance', '--db-instance-identifier', $rt, '--profile', $global:AWSProfile) | Out-Null
+            } catch {
+                Write-Host "  ERROR rebooting '$rt' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
+                return $noFix
+            }
         }
     }
 
@@ -412,17 +522,21 @@ function global:Invoke-BGPreflightAutoFix {
         return $noFix
     }
 
-    if (-not (Wait-BGPreflightSourceReady -SourceId $sourceId -IsAurora:$isAurora -RequireInSync -PollSeconds $PollSeconds)) {
-        Write-Host "  Wait did not finish. Re-run 'Create Blue/Green Deployment' once '$sourceId' is available and in-sync." -ForegroundColor Yellow
-        return $noFix
+    if ($needSrcFix) {
+        if (-not (Wait-BGPreflightSourceReady -SourceId $sourceId -IsAurora:$isAurora -RequireInSync -PollSeconds $PollSeconds)) {
+            Write-Host "  Wait did not finish. Re-run 'Create Blue/Green Deployment' once '$sourceId' is available and in-sync." -ForegroundColor Yellow
+            return $noFix
+        }
+        Clear-InstanceCache
     }
 
-    Clear-InstanceCache
     $refreshed = $SourceInstance
-    try {
-        $fresh = Get-CurrentInstanceObject -InstanceId ([string]$Plan.InstanceId)
-        if ($fresh) { $refreshed = $fresh }
-    } catch { Write-RdsIgnored $_ }
+    if ($needSrcFix) {
+        try {
+            $fresh = Get-CurrentInstanceObject -InstanceId ([string]$Plan.InstanceId)
+            if ($fresh) { $refreshed = $fresh }
+        } catch { Write-RdsIgnored $_ }
+    }
 
     Write-Host "  Auto-fix complete! Re-running pre-flight checks..." -ForegroundColor Green
     return [PSCustomObject]@{ Fixed = $true; RefreshedSource = $refreshed }

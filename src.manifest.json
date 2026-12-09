@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "694b93a204d051c8fa513217c820f3860da481ed6551d93b0ad5080de4e9d272"
+      "sha256": "574b7e79f79a8c540b26cc0ca602a811edec63bb69bcac249a987f209fe13822"
     },
     {
       "name": "10-core-base.ps1",
@@ -14,11 +14,11 @@
     },
     {
       "name": "11-core-data.ps1",
-      "sha256": "a0c13b49d2337c4fd402b3c764af1038c57ad90bf4735eb93500bd00a5b8b969"
+      "sha256": "b2f5eb7dca134e93ed74ae77c06c216d71f29454387a2708b9282533355fb5f7"
     },
     {
       "name": "20-ui.ps1",
-      "sha256": "8788c09b8a1c263d591683c98453f7aa006ddbae1312bd4390504d9f19e8a498"
+      "sha256": "436279dc73ebeeec0b8aba436441c27bb3666ce09925480fa0f56ae4de83f43d"
     },
     {
       "name": "20a-ui.ps1",
@@ -98,11 +98,11 @@
     },
     {
       "name": "44-bg-create.ps1",
-      "sha256": "989de592dce1ec91269df1ac45ed71c9da0d0e0aad6964528b85cdd098d9d028"
+      "sha256": "9bc552818c6a5cfdb666ee44f9af3d4de9af21735f9feea5da7cc57d2d6278cf"
     },
     {
       "name": "44a-bg-create.ps1",
-      "sha256": "adeca320b31713d8a1a8087257d563da4a89a3d9053ad687c09edd2e6945caf7"
+      "sha256": "fc59331d979f55790d0f691c982cb14fe9c5c2588f9fbdb7a730271ab71bed2c"
     },
     {
       "name": "44b-bg-create.ps1",
@@ -110,7 +110,7 @@
     },
     {
       "name": "44c-bg-preflight.ps1",
-      "sha256": "c61f67d58fef551d0606da073375b642a3c991e4942d75f16c7632c78c0c8186"
+      "sha256": "ffeae97a80d8ac22d2cb1e284c5322505c88f0f67f950f620cae62836b89b4bf"
     },
     {
       "name": "44d-bg-read-replica.ps1",
