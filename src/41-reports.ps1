@@ -55,9 +55,99 @@ function Show-Instance-Details {
     if ($Instance.DBClusterIdentifier) {
         Write-Host "Aurora cluster:  $($Instance.DBClusterIdentifier)" -ForegroundColor White
     }
-    $pgs = if ($Instance.DBParameterGroups) { (@($Instance.DBParameterGroups) | ForEach-Object { $_.DBParameterGroupName }) -join ", " } else { "None" }
-    Write-Host "Param Groups:    $pgs" -ForegroundColor White
-    Write-Host "Status:          $($Instance.DBInstanceStatus)" -ForegroundColor White
+    $pgPending = $false
+    $pgParts = New-Object System.Collections.Generic.List[string]
+    foreach ($pg in @($Instance.DBParameterGroups)) {
+        if (-not $pg) { continue }
+        $st = if ($pg.PSObject.Properties['ParameterApplyStatus'] -and $pg.ParameterApplyStatus) { [string]$pg.ParameterApplyStatus } else { '' }
+        if ($st -and $st -ne 'in-sync') { $pgPending = $true }
+        $pgParts.Add($(if ($st) { "$($pg.DBParameterGroupName) ($st)" } else { "$($pg.DBParameterGroupName)" }))
+    }
+    $pgs = if ($pgParts.Count -gt 0) { $pgParts -join ", " } else { "None" }
+    Write-Host "Param Groups:    $pgs" -ForegroundColor $(if ($pgPending) { 'Yellow' } else { 'White' })
+    $statusColor = if ([string]$Instance.DBInstanceStatus -eq 'available') { 'Green' } elseif ([string]$Instance.DBInstanceStatus -eq 'stopped') { 'Yellow' } else { 'Cyan' }
+    Write-Host "Status:          $($Instance.DBInstanceStatus)" -ForegroundColor $statusColor
+
+    # Patching & Upgrades (OS update / pending maintenance + highest minor/major upgrade)
+    $maintArns = @()
+    if ($Instance.PSObject.Properties['DBInstanceArn'] -and $Instance.DBInstanceArn) { $maintArns += [string]$Instance.DBInstanceArn }
+    if ($Instance.DBClusterIdentifier -and [string]$Instance.DBInstanceArn -match '^(arn:[^:]+:rds:[^:]+:\d+):db:') {
+        $maintArns += "$($Matches[1]):cluster:$($Instance.DBClusterIdentifier)"
+    }
+    $maint = Get-InstancePendingMaintenanceSummary -ResourceArns $maintArns
+    $upg = Get-InstanceUpgradeAvailability -Engine ([string]$Instance.Engine) -EngineVersion ([string]$Instance.EngineVersion)
+
+    $osColor = if (-not $maint.Checked) { 'DarkGray' } elseif ($maint.HasOSUpdate) { 'Yellow' } else { 'Green' }
+    Write-Host "Pending OS Upd:  $($maint.OSUpdateDisplay)" -ForegroundColor $osColor
+    if ($maint.OtherActions.Count -gt 0) {
+        Write-Host "Other Maint.:    $($maint.OtherActions -join '; ')" -ForegroundColor Yellow
+    }
+    $minorColor = if (-not $upg.Checked) { 'DarkGray' } elseif ($upg.HighestMinor) { 'Yellow' } else { 'Green' }
+    Write-Host "Minor Update:    $($upg.MinorDisplay)" -ForegroundColor $minorColor
+    $majorColor = if (-not $upg.Checked) { 'DarkGray' } elseif ($upg.HighestMajor) { 'Cyan' } else { 'Gray' }
+    Write-Host "Major Update:    $($upg.MajorDisplay)" -ForegroundColor $majorColor
+
+    # Pending modified values (e.g. pending reboot / class / version change)
+    $pendingMods = @()
+    if ($Instance.PSObject.Properties['PendingModifiedValues'] -and $Instance.PendingModifiedValues) {
+        foreach ($prop in $Instance.PendingModifiedValues.PSObject.Properties) {
+            if ($null -ne $prop.Value -and -not [string]::IsNullOrWhiteSpace("$($prop.Value)")) {
+                $pendingMods += "$($prop.Name)=$($prop.Value)"
+            }
+        }
+    }
+    $pendingModsDisplay = if ($pendingMods.Count -gt 0) { $pendingMods -join ', ' } else { 'None' }
+    if ($pendingMods.Count -gt 0) {
+        Write-Host "Pending Changes: $pendingModsDisplay" -ForegroundColor Yellow
+    }
+
+    # Network, HA, Storage & Protection (all from $Instance - zero extra AWS calls)
+    $azDisplay = if ($Instance.MultiAZ -eq $true) {
+        $sec = if ($Instance.PSObject.Properties['SecondaryAvailabilityZone'] -and $Instance.SecondaryAvailabilityZone) { " / $($Instance.SecondaryAvailabilityZone)" } else { '' }
+        "Multi-AZ ($($Instance.AvailabilityZone)$sec)"
+    } elseif ($Instance.AvailabilityZone) { "Single-AZ ($($Instance.AvailabilityZone))" } else { 'N/A' }
+    $vpcDisplay = if ($Instance.PSObject.Properties['DBSubnetGroup'] -and $Instance.DBSubnetGroup) {
+        "$($Instance.DBSubnetGroup.VpcId) / $($Instance.DBSubnetGroup.DBSubnetGroupName)"
+    } else { 'N/A' }
+
+    $storParts = @()
+    if ($Instance.StorageType) { $storParts += [string]$Instance.StorageType }
+    if ($Instance.AllocatedStorage) {
+        $maxStr = if ($Instance.PSObject.Properties['MaxAllocatedStorage'] -and $Instance.MaxAllocatedStorage) { " (max $($Instance.MaxAllocatedStorage) GiB)" } else { '' }
+        $storParts += "$($Instance.AllocatedStorage) GiB$maxStr"
+    }
+    if ($Instance.PSObject.Properties['Iops'] -and $Instance.Iops) { $storParts += "$($Instance.Iops) IOPS" }
+    if ($Instance.PSObject.Properties['StorageThroughput'] -and $Instance.StorageThroughput) { $storParts += "$($Instance.StorageThroughput) MiB/s" }
+    if ($Instance.StorageEncrypted -eq $true) { $storParts += 'Encrypted' }
+    $storageDisplay = if ($storParts.Count -gt 0) { $storParts -join ', ' } else { 'N/A' }
+    $storOpt = if ($Instance.PSObject.Properties['IsStorageConfigUpgradeAvailable'] -and $Instance.IsStorageConfigUpgradeAvailable -eq $true) { 'Available' } else { 'No' }
+
+    $delProt = if ($Instance.DeletionProtection -eq $true) { 'ON' } else { 'OFF' }
+    $backupRet = if ($null -ne $Instance.BackupRetentionPeriod) { "$($Instance.BackupRetentionPeriod)d" } else { 'N/A' }
+    $maintWin = if ($Instance.PreferredMaintenanceWindow) { [string]$Instance.PreferredMaintenanceWindow } else { 'N/A' }
+    $autoMinor = if ($Instance.AutoMinorVersionUpgrade -eq $true) { 'ON' } else { 'OFF' }
+    $caCert = if ($Instance.PSObject.Properties['CACertificateIdentifier'] -and $Instance.CACertificateIdentifier) { [string]$Instance.CACertificateIdentifier } else { 'N/A' }
+
+    Write-Host "HA / AZ:         $azDisplay" -ForegroundColor White
+    Write-Host "VPC / Subnet:    $vpcDisplay" -ForegroundColor White
+    Write-Host "Storage:         $storageDisplay" -ForegroundColor White
+    if ($storOpt -eq 'Available') { Write-Host "Storage Optim.:  Available" -ForegroundColor Yellow }
+    Write-Host "Deletion Prot.:  $delProt" -ForegroundColor $(if ($delProt -eq 'ON') { 'Green' } else { 'Yellow' })
+    Write-Host "Backup / Maint:  Retention $backupRet | Window: $maintWin | AutoMinor: $autoMinor" -ForegroundColor Gray
+    Write-Host "CA Certificate:  $caCert" -ForegroundColor Gray
+
+    # Read Replicas (both directions)
+    $ownedReplicas = @()
+    if ($Instance.PSObject.Properties['ReadReplicaDBInstanceIdentifiers'] -and $Instance.ReadReplicaDBInstanceIdentifiers) {
+        $ownedReplicas += @($Instance.ReadReplicaDBInstanceIdentifiers | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    }
+    if ($Instance.PSObject.Properties['ReadReplicaDBClusterIdentifiers'] -and $Instance.ReadReplicaDBClusterIdentifiers) {
+        $ownedReplicas += @($Instance.ReadReplicaDBClusterIdentifiers | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    }
+    $ownedReplicasDisplay = if ($ownedReplicas.Count -gt 0) { $ownedReplicas -join ', ' } else { 'None' }
+    if ($ownedReplicas.Count -gt 0) {
+        Write-Host "Read Replicas:   $ownedReplicasDisplay" -ForegroundColor Yellow
+    }
 
     $replicaLagDisplay = "N/A (Not a Read Replica)"
     if ($Instance.ReadReplicaSourceDBInstanceIdentifier) {
@@ -70,7 +160,7 @@ function Show-Instance-Details {
     }
     Write-Host "------------------------------------------"
 
-    $exportObj = [PSCustomObject]@{
+    $exportObj = [PSCustomObject][ordered]@{
         DBInstanceIdentifier = $Instance.DBInstanceIdentifier
         Endpoint             = $endpoint
         Engine               = "$($Instance.Engine) ($($Instance.EngineVersion))"
@@ -78,6 +168,23 @@ function Show-Instance-Details {
         Cluster              = $Instance.DBClusterIdentifier
         ParameterGroups      = $pgs
         Status               = $Instance.DBInstanceStatus
+        PendingOSUpdate      = $maint.OSUpdateDisplay
+        PendingMaintenance   = $maint.AllDisplay
+        MinorUpdateAvailable = $upg.MinorDisplay
+        HighestMinorVersion  = $(if ($upg.HighestMinor) { $upg.HighestMinor } else { '' })
+        MajorUpdateAvailable = $upg.MajorDisplay
+        HighestMajorVersion  = $(if ($upg.HighestMajor) { $upg.HighestMajor } else { '' })
+        PendingChanges       = $pendingModsDisplay
+        HA_AZ                = $azDisplay
+        VPC_Subnet           = $vpcDisplay
+        Storage              = $storageDisplay
+        StorageOptimization  = $storOpt
+        DeletionProtection   = $delProt
+        BackupRetention      = $backupRet
+        MaintenanceWindow    = $maintWin
+        AutoMinorUpgrade     = $autoMinor
+        CACertificate        = $caCert
+        ReadReplicas         = $ownedReplicasDisplay
         ReplicaLag           = $replicaLagDisplay
     }
     Export-Report -Data @($exportObj) -DefaultFileName "InstanceDetails-$($Instance.DBInstanceIdentifier)"

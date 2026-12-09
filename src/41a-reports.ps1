@@ -439,3 +439,131 @@ function Show-OtherReports-Menu {
         }
     }
 }
+
+function global:Get-InstanceUpgradeAvailability {
+    <#
+    .DESCRIPTION
+    Checks ValidUpgradeTarget for the given engine/version via cached Get-EngineVersionInfo and returns
+    the highest available minor and major engine versions (sorted numerically via Get-SortedEngineVersions).
+    Never throws: on API error returns Checked = $false with an error summary.
+    #>
+    param(
+        [string]$Engine,
+        [string]$EngineVersion
+    )
+    $out = [PSCustomObject]@{
+        Checked      = $false
+        HighestMinor = $null
+        MinorCount   = 0
+        HighestMajor = $null
+        MajorCount   = 0
+        MinorDisplay = 'N/A'
+        MajorDisplay = 'N/A'
+        Error        = $null
+    }
+    if ([string]::IsNullOrWhiteSpace($Engine) -or [string]::IsNullOrWhiteSpace($EngineVersion)) { return $out }
+    try {
+        $info = Get-EngineVersionInfo -Engine $Engine -EngineVersion $EngineVersion
+        $targets = if ($info -and $info.ValidUpgradeTarget) {
+            @($info.ValidUpgradeTarget | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.EngineVersion) -and ([string]$_.EngineVersion -ne $EngineVersion) })
+        } else { @() }
+        $minors = @($targets | Where-Object { -not ($_.IsMajorVersionUpgrade -eq $true -or "$($_.IsMajorVersionUpgrade)" -eq 'True') } | Get-SortedEngineVersions)
+        $majors = @($targets | Where-Object { ($_.IsMajorVersionUpgrade -eq $true -or "$($_.IsMajorVersionUpgrade)" -eq 'True') } | Get-SortedEngineVersions)
+
+        $out.Checked = $true
+        $out.MinorCount = $minors.Count
+        $out.MajorCount = $majors.Count
+        if ($minors.Count -gt 0) {
+            $out.HighestMinor = [string]$minors[$minors.Count - 1].EngineVersion
+            $out.MinorDisplay = "YES -> $($out.HighestMinor) ($($minors.Count) available)"
+        } else {
+            $out.MinorDisplay = 'No (latest minor)'
+        }
+        if ($majors.Count -gt 0) {
+            $out.HighestMajor = [string]$majors[$majors.Count - 1].EngineVersion
+            $out.MajorDisplay = "YES -> $($out.HighestMajor) ($($majors.Count) available)"
+        } else {
+            $out.MajorDisplay = 'No'
+        }
+    } catch {
+        $kind = Get-AwsErrorKind $_
+        $out.Error = $kind
+        $out.MinorDisplay = "Unavailable ($kind)"
+        $out.MajorDisplay = "Unavailable ($kind)"
+    }
+    return $out
+}
+
+function global:Get-InstancePendingMaintenanceSummary {
+    <#
+    .DESCRIPTION
+    Queries describe-pending-maintenance-actions for the given resource ARN(s) (DB instance and optional
+    Aurora cluster) and separates OS updates (system-update) from other pending maintenance actions.
+    Never throws: on API error returns Checked = $false.
+    #>
+    param([string[]]$ResourceArns)
+    $out = [PSCustomObject]@{
+        Checked         = $false
+        HasOSUpdate     = $false
+        OSUpdateDisplay = 'N/A'
+        OtherActions    = @()
+        AllDisplay      = 'None'
+        Error           = $null
+    }
+    $arns = @($ResourceArns | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    if ($arns.Count -eq 0) { return $out }
+
+    $osParts = New-Object System.Collections.Generic.List[string]
+    $otherParts = New-Object System.Collections.Generic.List[string]
+    $anyOk = $false
+    $lastErr = $null
+
+    foreach ($arn in $arns) {
+        try {
+            $data = Invoke-AwsJson -Arguments @('rds', 'describe-pending-maintenance-actions', '--resource-identifier', $arn, '--profile', $global:AWSProfile)
+            $anyOk = $true
+            if (-not $data -or -not $data.PendingMaintenanceActions) { continue }
+            foreach ($p in @($data.PendingMaintenanceActions)) {
+                if (-not $p -or -not $p.PendingMaintenanceActionDetails) { continue }
+                foreach ($d in @($p.PendingMaintenanceActionDetails)) {
+                    if (-not $d) { continue }
+                    $act = [string]$d.Action
+                    $desc = [string]$d.Description
+                    $meta = @()
+                    if ($d.OptInStatus) { $meta += "opt-in: $($d.OptInStatus)" }
+                    if ($d.AutoAppliedAfterDate) { $meta += "auto: $($d.AutoAppliedAfterDate)" }
+                    if ($d.ForcedApplyDate) { $meta += "forced: $($d.ForcedApplyDate)" }
+                    if ($d.CurrentApplyDate) { $meta += "scheduled: $($d.CurrentApplyDate)" }
+                    $suffix = if ($meta.Count -gt 0) { " [$($meta -join ', ')]" } else { '' }
+                    if ($act -eq 'system-update') {
+                        $label = if ($desc) { "$desc$suffix" } else { "OS update available$suffix" }
+                        $osParts.Add($label)
+                    } else {
+                        $label = if ($desc) { "${act}: ${desc}${suffix}" } else { "${act}${suffix}" }
+                        $otherParts.Add($label)
+                    }
+                }
+            }
+        } catch {
+            $lastErr = Get-AwsErrorKind $_
+        }
+    }
+
+    if (-not $anyOk) {
+        $out.Error = $lastErr
+        $out.OSUpdateDisplay = "Unavailable ($lastErr)"
+        $out.AllDisplay = "Unavailable ($lastErr)"
+        return $out
+    }
+
+    $out.Checked = $true
+    $out.HasOSUpdate = ($osParts.Count -gt 0)
+    $out.OSUpdateDisplay = if ($osParts.Count -gt 0) { "YES - $($osParts -join '; ')" } else { 'No (up to date)' }
+    $out.OtherActions = @($otherParts.ToArray())
+    $all = @()
+    if ($osParts.Count -gt 0) { $all += "OS Update: $($osParts -join '; ')" }
+    if ($otherParts.Count -gt 0) { $all += ($otherParts -join '; ') }
+    $out.AllDisplay = if ($all.Count -gt 0) { $all -join ' | ' } else { 'None' }
+    return $out
+}
+
