@@ -309,6 +309,79 @@ function Stop-BGSwOldBlue {
     }
 }
 
+function Invoke-BGSwStopOldBlueWithRetry {
+    <#
+    .DESCRIPTION
+    Priority post-switchover step: stops the old Blue so applications cannot connect to stale data.
+    Calls Stop-BGSwOldBlue first; on failure checks whether the old Blue is already stopping/stopped,
+    automatically retries transient post-switchover states (e.g. renaming/modifying/backing-up), and
+    with -Interactive offers a retry loop ([R] Retry now / [W] Wait & retry / [N] Skip) if it still fails.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$OldBlue,
+        [int]$AutoRetries = 2,
+        [int]$RetryDelaySeconds = 20,
+        [switch]$Interactive
+    )
+    $res = Stop-BGSwOldBlue -OldBlue $OldBlue
+    if ($res -in @('stopping', 'stopped') -or $res -like 'dry-run*') { return $res }
+
+    $checkAlreadyStopped = {
+        try {
+            $det = Get-BGSwResourceDetails -Id $OldBlue.Id -Type $OldBlue.Type
+            if ($det -and $det.Status) { return [string]$det.Status }
+        } catch { Write-RdsIgnored $_ }
+        return $null
+    }
+
+    $curState = & $checkAlreadyStopped
+    if ($curState -in @('stopping', 'stopped')) {
+        Write-Host "  Old Blue '$($OldBlue.Id)' is already '$curState'." -ForegroundColor Green
+        return $curState
+    }
+
+    $isRetryable = ($res -match 'InvalidState|Throttling|Transient|Timeout')
+    if ($AutoRetries -gt 0 -and $isRetryable) {
+        for ($attempt = 1; $attempt -le $AutoRetries; $attempt++) {
+            $stateText = if ($curState) { " (current status: '$curState')" } else { '' }
+            Write-Host "  Old Blue '$($OldBlue.Id)' could not be stopped yet$stateText - waiting ${RetryDelaySeconds}s before auto-retry $attempt/$AutoRetries (ESC to skip wait)..." -ForegroundColor Yellow
+            $stopKey = Wait-BGSwInterval -Seconds $RetryDelaySeconds
+            if ($stopKey -eq 'Escape') { break }
+            $curState = & $checkAlreadyStopped
+            if ($curState -in @('stopping', 'stopped')) {
+                Write-Host "  Old Blue '$($OldBlue.Id)' is now '$curState'." -ForegroundColor Green
+                return $curState
+            }
+            $res = Stop-BGSwOldBlue -OldBlue $OldBlue
+            if ($res -in @('stopping', 'stopped') -or $res -like 'dry-run*') { return $res }
+            $curState = & $checkAlreadyStopped
+            if ($curState -in @('stopping', 'stopped')) { return $curState }
+            if ($res -notmatch 'InvalidState|Throttling|Transient|Timeout') { break }
+        }
+    }
+
+    if (-not $Interactive) { return $res }
+
+    while ($true) {
+        Write-Host ""
+        Write-Host "  PRIORITY: Old Blue '$($OldBlue.Id)' is STILL RUNNING ($res)!" -ForegroundColor Red
+        Write-Host "  Stopping old Blue prevents applications from connecting to stale data." -ForegroundColor Yellow
+        $ans = "$(Read-Host "  Retry stopping old Blue '$($OldBlue.Id)'? [R=Retry now (default) / W=Wait ${RetryDelaySeconds}s & retry / N=Leave running]")".Trim()
+        if ($ans -match '^(?i)(n|no|s|skip)$') { return $res }
+        if ($ans -match '^(?i)(w|wait)$') {
+            Write-Host "  Waiting ${RetryDelaySeconds}s before retrying stop of '$($OldBlue.Id)' (ESC to cancel wait)..." -ForegroundColor Cyan
+            [void](Wait-BGSwInterval -Seconds $RetryDelaySeconds)
+        }
+        $curState = & $checkAlreadyStopped
+        if ($curState -in @('stopping', 'stopped')) {
+            Write-Host "  Old Blue '$($OldBlue.Id)' is now '$curState'." -ForegroundColor Green
+            return $curState
+        }
+        $res = Stop-BGSwOldBlue -OldBlue $OldBlue
+        if ($res -in @('stopping', 'stopped') -or $res -like 'dry-run*') { return $res }
+    }
+}
+
 function Start-PostSwitchoverCleanup {
     <#
     .DESCRIPTION
@@ -406,6 +479,7 @@ function Start-PostSwitchoverCleanup {
     if (Remove-BGSwDeploymentResource -BGDeploymentId $BGDeploymentId -Status $roles.Status) {
         Write-Host "The old Blue '$($roles.Other.Id)' remains for a later cleanup (it can be deleted with 'Delete Instance(s)')." -ForegroundColor Yellow
         Write-BGSwAutoStartReminder
+        Invoke-BGReadReplicaPromptAfterCleanup -PrimaryId $roles.Production.Id -BGDeploymentId $BGDeploymentId
     }
 }
 
@@ -438,6 +512,7 @@ function Invoke-BGSwAfterSwitchoverInteractive {
 
     Write-Host ""
     $kindText = if ($old.Type -eq 'cluster') { 'Aurora cluster' } else { 'DB instance' }
+    Write-Host "  PRIORITY STEP: Stop old Blue '$($old.Id)' ($kindText) so applications cannot connect to the old database." -ForegroundColor Cyan
     if (-not $verifyOk) {
         # W-2: verification did not pass - stopping is never a bare Enter; the default is to leave the old Blue running
         $stopOld = "$(Read-Host "Verification did NOT pass. Type the name '$($old.Id)' to stop the old Blue anyway, or press Enter to leave it running")".Trim()
@@ -451,12 +526,12 @@ function Invoke-BGSwAfterSwitchoverInteractive {
         $doStop = ($stopOld -notmatch '^(?i)(n|no)$')
     }
     if ($doStop) {
-        $stopRes = Stop-BGSwOldBlue -OldBlue $old
-        $c = if ($stopRes -eq 'stopping') { 'Green' } elseif ($stopRes -like 'dry-run*') { 'Magenta' } else { 'Red' }
+        $stopRes = Invoke-BGSwStopOldBlueWithRetry -OldBlue $old -Interactive
+        $c = if ($stopRes -in @('stopping', 'stopped')) { 'Green' } elseif ($stopRes -like 'dry-run*') { 'Magenta' } else { 'Red' }
         Write-Host "  Old Blue '$($old.Id)': $stopRes" -ForegroundColor $c
         Write-BGSwAutoStartReminder
     } else {
-        Write-Host "  Old Blue '$($old.Id)' left running (and costing) - delete or stop it later." -ForegroundColor Yellow
+        Write-Host "  Old Blue '$($old.Id)' left running (and costing) - applications may still connect to it; stop or delete it ASAP." -ForegroundColor Yellow
     }
 
     Write-Host ""

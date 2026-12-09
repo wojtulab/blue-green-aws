@@ -542,7 +542,10 @@ function Invoke-BGSwDeleteResourceOnly {
         return $false
     }
     $ok = Remove-BGSwDeploymentResource -BGDeploymentId $bgId -Status $Roles.Status
-    if ($ok -and $Roles.SwitchedOver) { Write-BGSwAutoStartReminder }
+    if ($ok -and $Roles.SwitchedOver) {
+        Write-BGSwAutoStartReminder
+        Invoke-BGReadReplicaPromptAfterCleanup -PrimaryId $Roles.Production.Id -BGDeploymentId $bgId
+    }
     return $ok
 }
 

@@ -223,7 +223,7 @@
                 Write-Host "    $($c.StopResult)" -ForegroundColor Yellow
                 continue
             }
-            $c.StopResult = Stop-BGSwOldBlue -OldBlue $old
+            $c.StopResult = Invoke-BGSwStopOldBlueWithRetry -OldBlue $old -AutoRetries 2 -RetryDelaySeconds 20
             Write-Host "    Old Blue '$($old.Id)': $($c.StopResult)" -ForegroundColor Gray
         }
         Clear-InstanceCache
@@ -268,6 +268,23 @@
         return
     }
     Clear-InstanceCache
+    $failedStops = @($toRun | Where-Object { $_.FinalStatus -eq 'SWITCHOVER_COMPLETED' -and $_.OldBlueId -and $_.StopResult -like 'stop failed*' })
+    if ($failedStops.Count -gt 0) {
+        Write-Host ""
+        Write-Host "PRIORITY: $($failedStops.Count) old Blue database(s) failed to stop:" -ForegroundColor Red
+        foreach ($fc in $failedStops) {
+            Write-Host "  - $($fc.OldBlueId) ($($fc.BGName)): $($fc.StopResult)" -ForegroundColor Yellow
+        }
+        $retryBatch = "$(Read-Host "Retry stopping failed old Blue database(s) now? [Y/n]")".Trim()
+        if ($retryBatch -notmatch '^(?i)(n|no)$') {
+            foreach ($fc in $failedStops) {
+                $fcOld = [PSCustomObject]@{ Id = $fc.OldBlueId; Type = $fc.OldBlueType }
+                $fc.StopResult = Invoke-BGSwStopOldBlueWithRetry -OldBlue $fcOld -AutoRetries 0 -RetryDelaySeconds 20 -Interactive
+                if ($fc.StopResult -in @('stopping', 'stopped')) { $anyOldBlueStopped = $true }
+            }
+            Clear-InstanceCache
+        }
+    }
     $batchOk = @($toRun | Where-Object { $_.FinalStatus -eq 'SWITCHOVER_COMPLETED' }).Count
     $batchFail = @($toRun | Where-Object { $_.FinalStatus -ne 'SWITCHOVER_COMPLETED' }).Count
     if ($toRun.Count -gt 0) {

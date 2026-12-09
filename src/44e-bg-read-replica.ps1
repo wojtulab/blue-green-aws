@@ -264,6 +264,39 @@ function global:Set-BGReadReplicaDeploymentLink {
     }
 }
 
+function global:Find-BGReadReplicaActiveDeployment {
+    <#
+    .DESCRIPTION
+    Returns any Blue/Green deployment that still references the given PrimaryId or BGDeploymentId
+    (so we can warn/block recreating a Read Replica before switchover and BG cleanup are complete).
+    #>
+    param(
+        [object[]]$Deployments,
+        [Parameter(Mandatory = $true)][string]$PrimaryId,
+        [string]$BGDeploymentId
+    )
+    $esc = [regex]::Escape($PrimaryId)
+    $arnRx = "(?i):(db|cluster):$esc$"
+    $hits = @()
+    foreach ($bg in @($Deployments | Where-Object { $_ })) {
+        $id = [string]$bg.BlueGreenDeploymentIdentifier
+        if ($BGDeploymentId -and $id -eq $BGDeploymentId) { $hits += $bg; continue }
+        $src = [string]$bg.Source
+        $tgt = [string]$bg.Target
+        if (($src -and $src -match $arnRx) -or ($tgt -and $tgt -match $arnRx)) { $hits += $bg; continue }
+        $matchedDetail = $false
+        if ($bg.PSObject.Properties['SwitchoverDetails'] -and $bg.SwitchoverDetails) {
+            foreach ($sd in @($bg.SwitchoverDetails | Where-Object { $_ })) {
+                if (([string]$sd.SourceMember -match $arnRx) -or ([string]$sd.TargetMember -match $arnRx)) {
+                    $matchedDetail = $true; break
+                }
+            }
+        }
+        if ($matchedDetail) { $hits += $bg }
+    }
+    return $hits
+}
+
 function global:Invoke-BGReadReplicaRecreate {
     <#
     .DESCRIPTION
@@ -310,6 +343,37 @@ function global:Invoke-BGReadReplicaRecreate {
     if ($pStatus -ne 'available') {
         $go = "$(Read-Host "Primary '$primaryId' is '$pStatus' (not 'available'). Continue anyway? (y/N)")".Trim()
         if ($go -notmatch '^(?i)(y|yes)$') { return $false }
+    }
+
+    # 1b. Guard against recreating too early (multi-day BG window: BG deployment still exists!)
+    $bgArgs = @('rds', 'describe-blue-green-deployments', '--profile', $global:AWSProfile)
+    if ($primaryReg) { $bgArgs += @('--region', $primaryReg) }
+    $activeBgs = @()
+    try {
+        $bgResp = Invoke-AwsJson -Arguments $bgArgs
+        if ($bgResp -and $bgResp.BlueGreenDeployments) {
+            $activeBgs = @(Find-BGReadReplicaActiveDeployment -Deployments @($bgResp.BlueGreenDeployments) -PrimaryId $primaryId -BGDeploymentId ([string]$Record.BGDeploymentId))
+        }
+    } catch {
+        Write-Log "Could not check active Blue/Green deployments before recreating '$rrId': $_" -NoConsole
+    }
+    if ($activeBgs.Count -gt 0) {
+        Write-Host ""
+        Write-Host "WARNING: Active Blue/Green deployment(s) still exist for '$primaryId'!" -ForegroundColor Red
+        foreach ($ab in $activeBgs) {
+            $abStatus = [string]$ab.Status
+            Write-Host ("  - {0} ({1})  Status: {2}" -f [string]$ab.BlueGreenDeploymentName, [string]$ab.BlueGreenDeploymentIdentifier, $abStatus) -ForegroundColor Yellow
+            if ($abStatus -in @('PROVISIONING', 'AVAILABLE', 'SWITCHOVER_IN_PROGRESS')) {
+                Write-Host "    Switchover has NOT completed yet! Recreating '$rrId' now would attach it to the OLD primary before switchover." -ForegroundColor Red
+            } else {
+                Write-Host "    Standard procedure: delete the Blue/Green deployment and old Blue first, then recreate the Read Replica." -ForegroundColor Yellow
+            }
+        }
+        $forceRr = "$(Read-Host "Recreate Read Replica '$rrId' anyway despite active BG deployment? (y/N)")".Trim()
+        if ($forceRr -notmatch '^(?i)(y|yes)$') {
+            Write-Host "Cancelled. Finish switchover and delete the BG deployment + old Blue first, then recreate '$rrId'." -ForegroundColor Yellow
+            return $false
+        }
     }
 
     # 2. Check if Read Replica already exists

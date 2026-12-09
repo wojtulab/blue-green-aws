@@ -818,6 +818,34 @@ function Remove-RDS-Interactive {
 
     Clear-InstanceCache   # OPS-1: also drops the background warm job (its result predates this change)
     Show-InstOpsSummary -Results $results.ToArray() -Title "DELETE SUMMARY"
+    # Multi-day BG workflow: if an old Blue (*-oldN) was deleted here, remind about any saved Read Replicas waiting to be recreated.
+    try {
+        $deletedOld = @($results | Where-Object { $_.Result -eq 'OK' -and [string]$_.Id -match '-old\d+$' })
+        if ($deletedOld.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$global:TrackedDeploymentsPath)) {
+            $rrDir = Join-Path (Split-Path -Parent $global:TrackedDeploymentsPath) 'read_replicas'
+            if (Test-Path -LiteralPath $rrDir) {
+                $pendingRecs = @()
+                foreach ($rf in @(Get-ChildItem -LiteralPath $rrDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+                    try {
+                        $rec = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($rf.FullName, [System.Text.Encoding]::UTF8))
+                        if ($rec -and [string]$rec.Profile -eq [string]$global:AWSProfile -and [string]$rec.Status -eq 'DELETED_PRE_BG') {
+                            $pendingRecs += $rec
+                        }
+                    } catch { Write-RdsIgnored $_ }
+                }
+                foreach ($delItem in $deletedOld) {
+                    $candPrimary = ([string]$delItem.Id) -replace '-old\d+$', ''
+                    $hits = @($pendingRecs | Where-Object { [string]$_.PrimaryId -ieq $candPrimary })
+                    if ($hits.Count -gt 0) {
+                        $rrNames = (@($hits | ForEach-Object { [string]$_.ReplicaId }) -join ', ')
+                        Write-Host ""
+                        Write-Host "REMINDER: Primary '$candPrimary' has saved Read Replica(s) ready to recreate: $rrNames" -ForegroundColor Yellow
+                        Write-Host "          Open RDS Management -> 'Recreate Saved Read Replica' to recreate them now." -ForegroundColor Cyan
+                    }
+                }
+            }
+        }
+    } catch { Write-RdsIgnored $_ }
     Read-Host "Press Enter to menu..."
 }
 

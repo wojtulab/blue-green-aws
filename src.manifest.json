@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "35fb705aa38ce6eea04e17a1228749a6a6c93463915ab299436a60a871119043"
+      "sha256": "768cbfa16c385859437b7d97fa5c84afbe8024c663219ea870a64a9121ee6321"
     },
     {
       "name": "10-core-base.ps1",
@@ -82,7 +82,7 @@
     },
     {
       "name": "42-instances-ops.ps1",
-      "sha256": "2cfad2646c6a97883971be150097483d6cab5dc56ebaae33abc76792a96fd206"
+      "sha256": "3c884500c443a0b65195d8be127f4d9978edf6c22ce11978e28d8f056dfcb50a"
     },
     {
       "name": "42a-instances-ops.ps1",
@@ -118,7 +118,7 @@
     },
     {
       "name": "44e-bg-read-replica.ps1",
-      "sha256": "e3d0656b578adf20a03987a1b61be7e71d1568ce06b92b87f28ed7fa57de514c"
+      "sha256": "3040618e8e646d5e2acef116ec5367fe18e2d02378e997f4c19efcb480f21591"
     },
     {
       "name": "45-bg-monitor.ps1",
@@ -130,15 +130,15 @@
     },
     {
       "name": "46-bg-switchover-delete.ps1",
-      "sha256": "4fd4af344d1027c59a52d7da50d85f81512e274d4cd43e7a67b86c4bf963993a"
+      "sha256": "931904b2820cf2882f4eff5b64343bd469f7c49d7c2d14065586ce720821fbbd"
     },
     {
       "name": "46a-bg-switchover-delete.ps1",
-      "sha256": "674fc5e7d9b5327102454ab48cded6a03406d4944980e4fc645442cf17f0d3d2"
+      "sha256": "829423f315ea240a3e5eea3a2c749ce92d9f79afdfc6c0c6d079813f05bad238"
     },
     {
       "name": "46b-bg-switchover-delete.ps1",
-      "sha256": "13edefb4854bb25fe62d2bd3e2404a5a9d3909907534fc29a3417cbfe517fe48"
+      "sha256": "8e217d7b148d7a41ae21f7929841c373c326dffd741af785e351f32fcddac5fa"
     },
     {
       "name": "47-inventory.ps1",
