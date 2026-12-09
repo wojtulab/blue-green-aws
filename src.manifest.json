@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "e3668aea96724903ab8d7c3008292c5d70b015432f92a0144d9f10c7e256c012"
+      "sha256": "694b93a204d051c8fa513217c820f3860da481ed6551d93b0ad5080de4e9d272"
     },
     {
       "name": "10-core-base.ps1",
@@ -98,11 +98,11 @@
     },
     {
       "name": "44-bg-create.ps1",
-      "sha256": "9c40f027825eeb1d4391c5084c9fa971f476130aa16df4ab30e6c03ae97f86b6"
+      "sha256": "989de592dce1ec91269df1ac45ed71c9da0d0e0aad6964528b85cdd098d9d028"
     },
     {
       "name": "44a-bg-create.ps1",
-      "sha256": "c7bb5e57206af3f0554f9655b0da412d0d309659acb753fe39c93c63bd73d249"
+      "sha256": "adeca320b31713d8a1a8087257d563da4a89a3d9053ad687c09edd2e6945caf7"
     },
     {
       "name": "44b-bg-create.ps1",
@@ -110,7 +110,7 @@
     },
     {
       "name": "44c-bg-preflight.ps1",
-      "sha256": "13f535d6a0c9fac747fdda90ad96afef35a7374fb0941eb22970d09098e04ac2"
+      "sha256": "c61f67d58fef551d0606da073375b642a3c991e4942d75f16c7632c78c0c8186"
     },
     {
       "name": "44d-bg-read-replica.ps1",

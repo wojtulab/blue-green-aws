@@ -251,17 +251,28 @@ function New-BGDeployment-Interactive {
         $adv = Read-BGCreateAdvancedOptions -Plan $plan
         if ($adv -ne 'OK') { return }
 
-        # 6. Pre-flight checks on fresh data
+        # 6. Pre-flight checks on fresh data (with optional auto-fix & re-check for PG logical replication / reboot)
         Show-Header
         Write-Host "Running pre-flight checks for '$($plan.Name)'..." -ForegroundColor Cyan
-        $pf = @{ SourceInstanceId = $plan.InstanceId; DeploymentName = $plan.Name; CachedInstance = $sourceObj }
-        if ($plan.TargetVersion) { $pf.TargetEngineVersion = $plan.TargetVersion }
-        if ($plan.TargetFamily) { $pf.TargetFamily = $plan.TargetFamily }
-        if ($plan.TargetParameterGroup) { $pf.TargetParameterGroupName = $plan.TargetParameterGroup }
-        if ($plan.TargetClusterParameterGroup) { $pf.TargetClusterParameterGroupName = $plan.TargetClusterParameterGroup }
-        if ($plan.TargetInstanceClass) { $pf.TargetInstanceClass = $plan.TargetInstanceClass }
+        $buildPf = {
+            $h = @{ SourceInstanceId = $plan.InstanceId; DeploymentName = $plan.Name; CachedInstance = $sourceObj }
+            if ($plan.TargetVersion) { $h.TargetEngineVersion = $plan.TargetVersion }
+            if ($plan.TargetFamily) { $h.TargetFamily = $plan.TargetFamily }
+            if ($plan.TargetParameterGroup) { $h.TargetParameterGroupName = $plan.TargetParameterGroup }
+            if ($plan.TargetClusterParameterGroup) { $h.TargetClusterParameterGroupName = $plan.TargetClusterParameterGroup }
+            if ($plan.TargetInstanceClass) { $h.TargetInstanceClass = $plan.TargetInstanceClass }
+            return $h
+        }
+        $pf = & $buildPf
         $checks = @(Test-BGDeploymentPreflight @pf)
         Show-BGPreflightResults -Results $checks
+        $autoFix = Invoke-BGPreflightAutoFix -Results $checks -Plan $plan -SourceInstance $sourceObj
+        if ($autoFix.Fixed) {
+            if ($autoFix.RefreshedSource) { $sourceObj = $autoFix.RefreshedSource }
+            $pf = & $buildPf
+            $checks = @(Test-BGDeploymentPreflight @pf)
+            Show-BGPreflightResults -Results $checks
+        }
         $cmdArgs = @(Get-BGCreateCommandArguments -Plan $plan)
         if (-not (Confirm-BGPreflightResults -Results $checks -Arguments $cmdArgs)) {
             Write-Host "Blue/Green deployment creation cancelled." -ForegroundColor Yellow

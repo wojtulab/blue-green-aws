@@ -482,14 +482,14 @@ function global:Read-BGCreateTaskNumber {
     # Task number (remembered for the session in $global:LastBGTaskNr). Returns the trimmed text or $null.
     Write-Host "`n[Task Reference]" -ForegroundColor Cyan
     if ($global:LastBGTaskNr) {
-        $taskNr = Read-Host "Nr taska [Enter = '$global:LastBGTaskNr', 'x' aby wyczyscic]"
+        $taskNr = Read-Host "Task number [Enter = '$global:LastBGTaskNr', 'x' to clear]"
         if ([string]::IsNullOrWhiteSpace($taskNr)) {
             $taskNr = $global:LastBGTaskNr
         } elseif ("$taskNr".Trim() -eq 'x') {
             $taskNr = ''
         }
     } else {
-        $taskNr = Read-Host "Nr taska ['Enter' aby pominac]"
+        $taskNr = Read-Host "Task number [Enter to skip]"
     }
     $global:LastBGTaskNr = if ([string]::IsNullOrWhiteSpace($taskNr)) { $null } else { "$taskNr".Trim() }
     return $global:LastBGTaskNr
