@@ -89,18 +89,6 @@ function Get-BGSwMaxConnections {
 
 
 
-function Set-BGSwOldBlueTags {
-    # Tags the old Blue (instance or cluster ARN) so it stays identifiable after the deployment is deleted.
-    # W-4: the switchover time is kept as a UTC timestamp (the protection window is counted in hours).
-    param([Parameter(Mandatory = $true)][string]$Arn, [Parameter(Mandatory = $true)][string]$BGDeploymentId)
-    $stamp = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
-    Invoke-AWS-WithRetry -Arguments @(
-        "rds", "add-tags-to-resource", "--resource-name", $Arn,
-        "--tags", "Key=bg-old-blue,Value=true", "Key=bg-switchover-date,Value=$stamp", "Key=bg-deployment,Value=$BGDeploymentId",
-        "--profile", $global:AWSProfile) | Out-Null
-    return $stamp
-}
-
 function Save-BGSwSwitchoverState {
     <#
     .DESCRIPTION
@@ -143,8 +131,8 @@ function Invoke-BGSwPostSwitchoverVerification {
     <#
     .DESCRIPTION
     Checklist after SWITCHOVER_COMPLETED: the new production (original identifier) is 'available' and
-    runs the green's engine version; the old Blue exists; its DatabaseConnections (informational);
-    tags the old Blue with bg-old-blue / bg-switchover-date / bg-deployment. -Compact prints one line
+    runs the green's engine version; the old Blue exists; its DatabaseConnections (informational).
+    Custom tags are not added (tags are managed by customer Terraform). -Compact prints one line
     (batch). Returns the results object.
     #>
     param(
@@ -217,13 +205,11 @@ function Invoke-BGSwPostSwitchoverVerification {
     }
 
     if ($OldBlue) {
-        $arn = [string]$OldBlue.Arn
         try {
             $o = Get-BGSwResourceDetails -Id $OldBlue.Id -Type $OldBlue.Type
             if ($o) {
                 $r.OldBlueExists = $true
                 $r.OldBlueStatus = $o.Status
-                if ($o.Arn) { $arn = $o.Arn }
                 & $add 'OK' "Old Blue '$($OldBlue.Id)' exists (status: $($o.Status))"
             } else {
                 $r.OldBlueExists = $false
@@ -243,27 +229,14 @@ function Invoke-BGSwPostSwitchoverVerification {
             if ($null -eq $conn) { & $add 'INFO' "Old Blue connections (CloudWatch, max over 5 min): no data" }
             elseif ($conn -gt 0) { & $add 'INFO' "Old Blue connections (CloudWatch, max over 5 min): $conn - some clients may still use the OLD endpoint" }
             else { & $add 'INFO' "Old Blue connections (CloudWatch, max over 5 min): 0" }
-            if ($arn -like 'arn:*') {
-                try {
-                    $date = Set-BGSwOldBlueTags -Arn $arn -BGDeploymentId $BGDeploymentId
-                    $r.Tagged = $true
-                    & $add 'OK' "Old Blue tagged: bg-old-blue=true, bg-switchover-date=$date, bg-deployment=$BGDeploymentId"
-                } catch {
-                    $r.TagError = "$($_.Exception.Message)".Trim()
-                    & $add 'WARN' "Tagging the old Blue failed ($(Get-AwsErrorKind $_)): $($r.TagError)"
-                }
-            } else {
-                & $add 'WARN' "Old Blue ARN unknown - not tagged"
-            }
         }
     } else {
-        & $add 'WARN' "Old Blue not identified - not checked and not tagged"
+        & $add 'WARN' "Old Blue not identified - not checked"
     }
 
     $prodPart = if ($r.ProductionOk) { "production '$ProductionId' available" } else { "production '$ProductionId' $(if ($r.ProductionStatus) { $r.ProductionStatus } else { 'NOT verified' })" }
     $verPart = if ($r.VersionOk -eq $true) { ", version $($r.ProductionVersion) OK" } elseif ($r.VersionOk -eq $false) { ", version $($r.ProductionVersion) (expected $ExpectedEngineVersion)" } else { "" }
-    $tagPart = if ($r.Tagged) { ", old Blue tagged" } elseif ($OldBlue) { ", old Blue NOT tagged" } else { "" }
-    $r.Summary = "$prodPart$verPart$tagPart"
+    $r.Summary = "$prodPart$verPart"
 
     if ($Compact) {
         $color = if ($r.ProductionOk -and $r.VersionOk -ne $false) { 'Green' } else { 'Yellow' }
@@ -811,7 +784,7 @@ function Invoke-Switchover-Interactive {
         Write-Host "[DRY-RUN] The switchover was NOT started. A real run would now:" -ForegroundColor Magenta
         Write-Host "  - poll the deployment every 15 s for up to $($timeout + 300) s (stop on failure / rollback)" -ForegroundColor Magenta
         if ($retrySet.Retries -gt 0) { Write-Host "  - after a rollback by AWS: up to $($retrySet.Retries) retries, $($retrySet.DelaySeconds / 60) min apart (fresh check, lag <= 1 s, 60 s countdown)" -ForegroundColor Magenta }
-        Write-Host "  - verify the new production '$sourceId' and tag the old Blue (bg-old-blue=true, bg-switchover-date, bg-deployment)" -ForegroundColor Magenta
+        Write-Host "  - verify the new production '$sourceId'" -ForegroundColor Magenta
         Write-Host "  - offer to stop the old Blue and to run the cleanup wizard" -ForegroundColor Magenta
         $runbookPath = Save-RdsRunbook -Title "switchover $bgName" -Checks $rows -StatePath $statePath
         Write-Host "  Runbook written: $runbookPath" -ForegroundColor Magenta

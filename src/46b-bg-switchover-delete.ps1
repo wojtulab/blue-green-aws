@@ -261,7 +261,7 @@
         Write-Host ""
         Write-Host "[DRY-RUN] No switchover was started. A real run would poll every 15 s (up to $($timeout + 300) s), then for each" -ForegroundColor Magenta
         if ($retrySet.Retries -gt 0) { Write-Host "after a rollback by AWS it would retry up to $($retrySet.Retries) times, $($retrySet.DelaySeconds / 60) min apart, and then for each" -ForegroundColor Magenta }
-        Write-Host "completed deployment identify the old Blue from AWS, verify the new production, tag and stop the old Blue." -ForegroundColor Magenta
+        Write-Host "completed deployment identify the old Blue from AWS, verify the new production and stop the old Blue." -ForegroundColor Magenta
         $batchRunbook = Save-RdsRunbook -Title "batch switchover" -Checks @($toRun | ForEach-Object { $_.Checks } | Where-Object { $_ })
         Write-Host "Runbook written: $batchRunbook" -ForegroundColor Magenta
         Read-Host "Press Enter to menu..." | Out-Null

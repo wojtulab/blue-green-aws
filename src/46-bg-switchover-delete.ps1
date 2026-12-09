@@ -447,7 +447,7 @@ function Invoke-BGSwDeleteOldBlue {
     $color = if ($r.Ok) { 'Green' } else { 'Red' }
     Write-Host "  $($r.Message)" -ForegroundColor $color
     if (-not $r.Ok -and $r.DeploymentDeleted) {
-        Write-Host "  The Blue/Green resource is gone - delete '$($old.Id)' later with 'Delete Instance(s)' (tagged bg-old-blue=true when switched over by this tool)." -ForegroundColor Yellow
+        Write-Host "  The Blue/Green resource is gone - delete '$($old.Id)' later with 'Delete Instance(s)'." -ForegroundColor Yellow
     }
     if ($r.Ok) {
         Invoke-BGReadReplicaPromptAfterCleanup -PrimaryId $prod.Id -BGDeploymentId $BGDeploymentId
