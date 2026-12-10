@@ -22,6 +22,7 @@ function Wait-BGReadReplicaDeleted {
             $inst = if ($resp -and $resp.DBInstances) { @($resp.DBInstances)[0] } else { $null }
             if (-not $inst) {
                 Write-Host "  Read Replica '$ReplicaId' has been deleted." -ForegroundColor Green
+                try { Send-BGNotification -Title 'RDS Read Replica Deleted' -Message "Read Replica '$ReplicaId' has been deleted." -Status 'AVAILABLE' -Async } catch { Write-RdsIgnored $_ }
                 return $true
             }
             $elapsed = [int]((Get-Date) - $start).TotalSeconds
@@ -29,6 +30,7 @@ function Wait-BGReadReplicaDeleted {
         } catch {
             if ("$_" -match 'DBInstanceNotFound') {
                 Write-Host "  Read Replica '$ReplicaId' has been deleted." -ForegroundColor Green
+                try { Send-BGNotification -Title 'RDS Read Replica Deleted' -Message "Read Replica '$ReplicaId' has been deleted." -Status 'AVAILABLE' -Async } catch { Write-RdsIgnored $_ }
                 return $true
             }
             Write-Host "  Error polling '$ReplicaId' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Yellow
@@ -575,6 +577,7 @@ function global:Wait-BGReadReplicaAvailable {
         $st = Get-BGReadReplicaLiveStatus -ReplicaId $ReplicaId -Region $Region
         if ($st -eq 'available') {
             Write-Host "  Read Replica '$ReplicaId' is now 'available'." -ForegroundColor Green
+            try { Send-BGNotification -Title 'RDS Read Replica Ready' -Message "Read Replica '$ReplicaId' is available - ready to apply post-create config." -Status 'AVAILABLE' -Async } catch { Write-RdsIgnored $_ }
             return $true
         }
         if ($st -eq 'not found') {
@@ -757,6 +760,7 @@ function global:Invoke-BGReadReplicaRecreate-Interactive {
         $actions.Add([PSCustomObject]@{ Key = 'recreate'; Label = "Recreate Read Replica '$($sel.ReplicaId)' on primary '$($sel.PrimaryId)'" })
         $actions.Add([PSCustomObject]@{ Key = 'show';     Label = "Show saved configuration & client report paths" })
         $actions.Add([PSCustomObject]@{ Key = 'dismiss';  Label = "Mark as DISMISSED (hide from RR PENDING reminder)" })
+        $actions.Add([PSCustomObject]@{ Key = 'remove';   Label = "Remove saved entry from list (keeps client reports)" })
         $actions.Add([PSCustomObject]@{ Key = 'back';     Label = "Back" })
 
         $actOpts = @($actions | ForEach-Object { $_.Label })
@@ -800,6 +804,22 @@ function global:Invoke-BGReadReplicaRecreate-Interactive {
                 $script:HeaderNotifyCache = $null
                 Write-Host "Marked '$($sel.ReplicaId)' as DISMISSED." -ForegroundColor Green
                 Start-Sleep -Seconds 1
+            }
+            'remove' {
+                if (Read-InstOpsYesNo -Prompt "Remove '$($sel.ReplicaId)' from saved list? (client reports in reports\ are kept) [y/N]" -Default $false) {
+                    if ($sel.StatePath -and (Test-Path -LiteralPath $sel.StatePath)) {
+                        try {
+                            Remove-Item -LiteralPath $sel.StatePath -Force
+                            $script:HeaderNotifyCache = $null
+                            Write-Host "Removed '$($sel.ReplicaId)' from saved list." -ForegroundColor Green
+                        } catch {
+                            Write-Host "Could not remove state file: $($_.Exception.Message)" -ForegroundColor Red
+                        }
+                    } else {
+                        Write-Host "State file was already removed." -ForegroundColor Yellow
+                    }
+                    Start-Sleep -Seconds 1
+                }
             }
         }
     }

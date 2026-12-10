@@ -118,7 +118,10 @@ function Wait-BGSwResourceStatus {
                 $d = Get-BGSwResourceDetails -Id $Id -Type $Type
                 if (-not $d) { Write-Host "  '$Id' no longer exists." -ForegroundColor Yellow; return $false }
                 $state = $d.Status
-                if ($state -eq $Status) { return $true }
+                if ($state -eq $Status) {
+                    try { Send-BGNotification -Title "RDS Status: $Status" -Message "Database '$Id' reached status '$Status'." -Status 'AVAILABLE' -Async } catch { Write-RdsIgnored $_ }
+                    return $true
+                }
             } catch {
                 $kind = Get-AwsErrorKind $_
                 if ($kind -eq 'Auth' -or $kind -eq 'AccessDenied') { return $false }

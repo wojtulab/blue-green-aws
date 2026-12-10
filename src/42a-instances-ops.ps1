@@ -343,6 +343,7 @@ function Wait-InstOpsResourceAvailable {
                 continue
             }
             Write-Host "  $($ResourceId): available (ready for upgrade)" -ForegroundColor Green
+            try { Send-BGNotification -Title 'RDS Ready for Upgrade' -Message "$resLabel is now available and ready for engine upgrade." -Status 'AVAILABLE' -Async } catch { Write-RdsIgnored $_ }
             return $true
         }
 
