@@ -282,9 +282,13 @@ function Check-SSOSession {
     $startUrl = Get-ProfileSsoStartUrl -ProfileName $global:AWSProfile
     if ($startUrl) {
         $ssoStatus = Get-SsoCacheTokenStatus -StartUrl $startUrl
-        if ($ssoStatus -eq 'Valid' -and $acctId) {
+        # ponytail: 'Refreshable' (access token past expiresAt, refresh token alive) skips sts too - the CLI refreshes
+        # the token on the first real call, and a revoked refresh token surfaces there (Invoke-AWS-WithRetry offers
+        # 'aws sso login'). Saves one aws.exe start + OIDC refresh + STS (5-10 s) every time the 1 h access token lapsed.
+        if ($ssoStatus -in @('Valid', 'Refreshable') -and $acctId) {
             $global:AWSAccountId = $acctId
-            Write-Log "AWS SSO session valid (cached) for '$global:AWSProfile' (Account: $acctId)." -ForegroundColor Gray
+            $how = if ($ssoStatus -eq 'Valid') { 'cached' } else { 'cached, token refreshes on first call' }
+            Write-Log "AWS SSO session valid ($how) for '$global:AWSProfile' (Account: $acctId)." -ForegroundColor Gray
             return $true
         }
         if ($ssoStatus -in @('Missing', 'Expired')) {
@@ -299,6 +303,9 @@ function Check-SSOSession {
         }
     }
 
+    # why the fast path was missed - a slow check shows the cause in the log
+    $tokText = if ($startUrl) { $ssoStatus } else { 'n/a' }
+    Write-Log "SSO fast path missed for '$global:AWSProfile' (token: $tokText, start URL: $([bool]$startUrl), account id: $([bool]$acctId)) - calling sts get-caller-identity." -ForegroundColor Gray
     try {
         $id = Invoke-AwsJson -Arguments @("sts", "get-caller-identity", "--profile", $global:AWSProfile)
         if ($id -and $id.Account) {
