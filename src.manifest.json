@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "c3062f14eafe2a6ec6af8ca6f1bbdc597bc54fa7938fe79fcd00063136d174e3"
+      "sha256": "4f1dd7475a90d6fcc14ae35e7185ae8c113bd384c41de4a77669ca2c5eacf270"
     },
     {
       "name": "10-core-base.ps1",
@@ -34,7 +34,7 @@
     },
     {
       "name": "30-session.ps1",
-      "sha256": "bd3fd66ac48dcf281cbcaa96ae6d92b5e67a30be1d6dd72db1371e087d8a82c9"
+      "sha256": "d3763284822c9bacabd6a65b4a57880d3073d9cc559337684f19d4c8290f77be"
     },
     {
       "name": "31-sso-automation.ps1",

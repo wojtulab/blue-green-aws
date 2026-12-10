@@ -172,17 +172,139 @@ function Invoke-SSOLogin {
     return $true
 }
 
+$script:VerifiedProfileSessions = @{}
+
+function ConvertFrom-SsoTimestamp {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    if ($Value -is [datetimeoffset]) { return $Value.UtcDateTime }
+    $dto = [datetimeoffset]::MinValue
+    if ([datetimeoffset]::TryParse([string]$Value, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$dto)) {
+        return $dto.UtcDateTime
+    }
+    return $null
+}
+
+function Get-ProfileSsoStartUrl {
+    param([string]$ProfileName)
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { return $null }
+    $cfg = if ($global:AWSConfigDataCache) { $global:AWSConfigDataCache } else { Get-AWSConfigData }
+    if (-not $cfg) { return $null }
+    $sess = Get-ProfileSSOSession -ProfileName $ProfileName
+    if ($sess -and $cfg.SsoSessions -and $cfg.SsoSessions.ContainsKey($sess) -and $cfg.SsoSessions[$sess].StartUrl) {
+        return [string]$cfg.SsoSessions[$sess].StartUrl
+    }
+    $root = Resolve-SSOLoginProfile -ProfileName $ProfileName
+    foreach ($p in @($ProfileName, $root)) {
+        if ($p -and $cfg.ProfileStartUrls -and $cfg.ProfileStartUrls.ContainsKey($p)) {
+            return [string]$cfg.ProfileStartUrls[$p]
+        }
+    }
+    return $null
+}
+
+function Get-SsoCacheTokenStatus {
+    <#
+    .DESCRIPTION
+    Inspects AWS CLI v2's local sso/cache/*.json for a cached access token matching StartUrl.
+    Returns 'Valid' (expiresAt > now + 2 min), 'Refreshable' (expired accessToken with valid refreshToken),
+    'Expired' (token found but expired without refreshToken), 'Missing', or 'Unknown'.
+    #>
+    param([string]$StartUrl)
+    if ([string]::IsNullOrWhiteSpace($StartUrl)) { return 'Unknown' }
+    $ssoCacheDir = Join-Path (Join-Path (Get-AWSDirectoryPath) 'sso') 'cache'
+    if (-not (Test-Path -LiteralPath $ssoCacheDir)) { return 'Missing' }
+
+    $normTarget = $StartUrl.Trim().TrimEnd('/').ToLowerInvariant()
+    $nowUtc = (Get-Date).ToUniversalTime()
+    $bestStatus = 'Missing'
+    $files = @(Get-ChildItem -LiteralPath $ssoCacheDir -Filter '*.json' -File -Force -ErrorAction SilentlyContinue)
+    foreach ($f in $files) {
+        try {
+            $obj = (Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop) | ConvertFrom-Json
+            if (-not $obj -or [string]::IsNullOrWhiteSpace([string]$obj.accessToken)) { continue }
+            $tokUrl = ([string]$obj.startUrl).Trim().TrimEnd('/').ToLowerInvariant()
+            if ($tokUrl -ne $normTarget) { continue }
+            $expUtc = ConvertFrom-SsoTimestamp $obj.expiresAt
+            if ($expUtc -and $expUtc -gt $nowUtc.AddMinutes(2)) {
+                return 'Valid'
+            }
+            if (-not [string]::IsNullOrWhiteSpace([string]$obj.refreshToken)) {
+                $regExp = ConvertFrom-SsoTimestamp $obj.registrationExpiresAt
+                if (-not $regExp -or $regExp -gt $nowUtc.AddMinutes(1)) {
+                    $bestStatus = 'Refreshable'
+                    continue
+                }
+            }
+            if ($bestStatus -eq 'Missing') { $bestStatus = 'Expired' }
+        } catch { Write-RdsIgnored $_ }
+    }
+    return $bestStatus
+}
+
+function Invoke-SSOLoginPromptAndVerify {
+    param([string]$Reason = 'Expired')
+    $loginProfile = Resolve-SSOLoginProfile -ProfileName $global:AWSProfile
+    if ($loginProfile -ne $global:AWSProfile) {
+        Write-Log "Profile '$global:AWSProfile' chains to root SSO profile '$loginProfile' — logging in via '$loginProfile'." -ForegroundColor Gray
+    }
+    if ($Reason -in @('Missing', 'Expired')) {
+        Write-Log "No active local AWS SSO token for '$global:AWSProfile' ($Reason)." -ForegroundColor Yellow
+    }
+    $resp = if ($Global:Config.SsoAutomation) { 'y' } else { Read-Host "Do you want to run 'aws sso login' now? (Y/n)" }
+    if ($resp -ne 'n' -and $resp -ne 'N' -and (Invoke-SSOLogin -ProfileName $loginProfile)) {
+        try {
+            $id = Invoke-AwsJson -Arguments @("sts", "get-caller-identity", "--profile", $global:AWSProfile)
+            if ($id -and $id.Account) {
+                $global:AWSAccountId = [string]$id.Account
+                $script:VerifiedProfileSessions[$global:AWSProfile] = @{ AccountId = $global:AWSAccountId; CheckedAt = (Get-Date).ToUniversalTime() }
+            }
+            return $true
+        } catch { Write-RdsIgnored $_ }
+    }
+    Write-Host "AWS calls for '$global:AWSProfile' will fail until you log in (F1 = back to profile selection)." -ForegroundColor Yellow
+    Start-Sleep -Seconds 2
+    return $false
+}
+
 function Check-SSOSession {
     <#
     .DESCRIPTION
-    Verifies the credentials of the active profile (sts get-caller-identity) and records the account ID
-    shown in the header. An expired SSO token triggers the login prompt inside Invoke-AWS-WithRetry.
+    Verifies the credentials of the active profile and records the account ID shown in the header.
+    Fast-paths SSO profiles using local sso/cache/*.json + config AccountId when valid, and falls
+    back to sts get-caller-identity when refresh/account lookup or non-SSO validation is needed.
     Returns $true when the session is usable.
     #>
     Write-Log "Checking AWS SSO session for '$global:AWSProfile'..." -ForegroundColor Gray
+    $cfg = if ($global:AWSConfigDataCache) { $global:AWSConfigDataCache } else { Get-AWSConfigData }
+    $acctId = if ($cfg -and $cfg.AccountIds -and $cfg.AccountIds.ContainsKey($global:AWSProfile)) { [string]$cfg.AccountIds[$global:AWSProfile] } else { $null }
+    $startUrl = Get-ProfileSsoStartUrl -ProfileName $global:AWSProfile
+    if ($startUrl) {
+        $ssoStatus = Get-SsoCacheTokenStatus -StartUrl $startUrl
+        if ($ssoStatus -eq 'Valid' -and $acctId) {
+            $global:AWSAccountId = $acctId
+            Write-Log "AWS SSO session valid (cached) for '$global:AWSProfile' (Account: $acctId)." -ForegroundColor Gray
+            return $true
+        }
+        if ($ssoStatus -in @('Missing', 'Expired')) {
+            return (Invoke-SSOLoginPromptAndVerify -Reason $ssoStatus)
+        }
+    } elseif ($script:VerifiedProfileSessions.ContainsKey($global:AWSProfile)) {
+        $entry = $script:VerifiedProfileSessions[$global:AWSProfile]
+        if ($entry -and (((Get-Date).ToUniversalTime() - $entry.CheckedAt).TotalMinutes -lt 15)) {
+            if ($entry.AccountId) { $global:AWSAccountId = [string]$entry.AccountId }
+            Write-Log "AWS session valid (cached) for '$global:AWSProfile'." -ForegroundColor Gray
+            return $true
+        }
+    }
+
     try {
         $id = Invoke-AwsJson -Arguments @("sts", "get-caller-identity", "--profile", $global:AWSProfile)
-        if ($id -and $id.Account) { $global:AWSAccountId = [string]$id.Account }
+        if ($id -and $id.Account) {
+            $global:AWSAccountId = [string]$id.Account
+            $script:VerifiedProfileSessions[$global:AWSProfile] = @{ AccountId = $global:AWSAccountId; CheckedAt = (Get-Date).ToUniversalTime() }
+        }
         return $true
     } catch {
         $kind = Get-AwsErrorKind $_
@@ -193,21 +315,7 @@ function Check-SSOSession {
             Start-Sleep -Seconds 2
             return $false
         }
-        $loginProfile = Resolve-SSOLoginProfile -ProfileName $global:AWSProfile
-        if ($loginProfile -ne $global:AWSProfile) {
-            Write-Log "Profile '$global:AWSProfile' chains to root SSO profile '$loginProfile' — logging in via '$loginProfile'." -ForegroundColor Gray
-        }
-        $resp = if ($Global:Config.SsoAutomation) { 'y' } else { Read-Host "Do you want to run 'aws sso login' now? (Y/n)" }
-        if ($resp -ne 'n' -and $resp -ne 'N' -and (Invoke-SSOLogin -ProfileName $loginProfile)) {
-            try {
-                $id = Invoke-AwsJson -Arguments @("sts", "get-caller-identity", "--profile", $global:AWSProfile)
-                if ($id -and $id.Account) { $global:AWSAccountId = [string]$id.Account }
-                return $true
-            } catch { Write-RdsIgnored $_ }
-        }
-        Write-Host "AWS calls for '$global:AWSProfile' will fail until you log in (F1 = back to profile selection)." -ForegroundColor Yellow
-        Start-Sleep -Seconds 2
-        return $false
+        return (Invoke-SSOLoginPromptAndVerify -Reason 'Auth')
     }
 }
 
@@ -241,6 +349,7 @@ function Clear-AwsSignInCache {
     $answer = Read-Host "Sign out and remove them? (y/N)"
     if ("$answer".Trim() -ine 'y') { return $false }
 
+    $script:VerifiedProfileSessions = @{}
     Reset-SessionState   # first: its background job could write a new role key
     $code = 1
     $origEAP = $ErrorActionPreference
@@ -499,8 +608,10 @@ function Get-AWSConfigData {
         Roles           = @{} # ProfileName -> RoleName
         Metadata        = @{} # ProfileName -> { Env, Type }
         SourceProfiles  = @{} # ChildProfile -> ParentProfile (for cross-account role chains)
-        ProfileSessions = @{} # ProfileName -> SessionName
-        SsoSessions     = @{} # SessionName -> @{ StartUrl, Region }
+        ProfileSessions  = @{} # ProfileName -> SessionName
+        SsoSessions      = @{} # SessionName -> @{ StartUrl, Region }
+        AccountIds       = @{} # ProfileName -> 12-digit Account ID (from sso_account_id or role_arn)
+        ProfileStartUrls = @{} # ProfileName -> legacy sso_start_url
     }
 
     $configFile = Get-AWSConfigFilePath
@@ -569,6 +680,14 @@ function Get-AWSConfigData {
                     # 1.6: the region of the profile, read from the file already parsed (no 'aws configure get' per profile)
                     if (-not $data.Regions) { $data.Regions = @{} }
                     $data.Regions[$currentProfile] = $matches['val'].Trim()
+                } elseif ($line -match "^sso_account_id\s*=\s*(?<val>\d{12})") {
+                    $data.AccountIds[$currentProfile] = $matches['val']
+                } elseif ($line -match "^role_arn\s*=\s*arn:aws[^:]*:iam::(?<acct>\d{12}):") {
+                    if (-not $data.AccountIds.ContainsKey($currentProfile)) {
+                        $data.AccountIds[$currentProfile] = $matches['acct']
+                    }
+                } elseif ($line -match "^sso_start_url\s*=\s*(?<val>.+)") {
+                    $data.ProfileStartUrls[$currentProfile] = $matches['val'].Trim()
                 }
             }
         }
