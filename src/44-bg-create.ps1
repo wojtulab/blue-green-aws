@@ -134,6 +134,7 @@ function global:New-BGCreatePlan {
         TargetStorageThroughput       = $null
         StorageConfigUpgradeAvailable = $false
         UpgradeStorageConfig          = $false
+        MasterSecretArn               = $null
         TaskNumber                    = $null
         TaskTag                       = $null
     }
@@ -163,6 +164,8 @@ function global:Initialize-BGCreatePlan {
     $plan.CurrentIops = $Instance.Iops
     $plan.CurrentStorageThroughput = $Instance.StorageThroughput
     $plan.StorageConfigUpgradeAvailable = ($Instance.IsStorageConfigUpgradeAvailable -eq $true)
+    $secArn = Get-RdsMasterSecretArn -Resource $Instance
+    if ($secArn) { $plan.MasterSecretArn = $secArn }
     if ($clusterId) { $plan.ClusterId = $clusterId }
     if ($engine -like 'aurora*' -and $clusterId) {
         $plan.IsAurora = $true
@@ -176,6 +179,8 @@ function global:Initialize-BGCreatePlan {
         if ($cluster.Engine) { $plan.Engine = "$($cluster.Engine)".Trim().ToLowerInvariant() }
         if ($cluster.EngineVersion) { $plan.CurrentVersion = "$($cluster.EngineVersion)".Trim() }
         $plan.CurrentClusterParameterGroup = [string]$cluster.DBClusterParameterGroup
+        $cSecArn = Get-RdsMasterSecretArn -Resource $cluster
+        if ($cSecArn) { $plan.MasterSecretArn = $cSecArn }
     }
     if (-not $plan.SourceArn) { $plan.SourceArn = $plan.SourceId }
     return $plan

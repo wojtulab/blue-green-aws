@@ -588,6 +588,26 @@ function Test-RdsSnapProtectedTag {
     return $false
 }
 
+function global:Get-RdsMasterSecretArn {
+    <#
+    .DESCRIPTION
+    Returns the AWS Secrets Manager ARN when a DB instance or Aurora cluster uses RDS Managed Master
+    Password (MasterUserSecret.SecretArn, or legacy MasterUserSecretArn), otherwise ''.
+    #>
+    param($Resource)
+    if ($null -eq $Resource) { return '' }
+    if ($Resource.PSObject.Properties['MasterUserSecret'] -and $Resource.MasterUserSecret) {
+        $ms = $Resource.MasterUserSecret
+        if ($ms.PSObject.Properties['SecretArn'] -and -not [string]::IsNullOrWhiteSpace([string]$ms.SecretArn)) {
+            return [string]$ms.SecretArn
+        }
+    }
+    if ($Resource.PSObject.Properties['MasterUserSecretArn'] -and -not [string]::IsNullOrWhiteSpace([string]$Resource.MasterUserSecretArn)) {
+        return [string]$Resource.MasterUserSecretArn
+    }
+    return ''
+}
+
 function Get-BGSwResourceDetails {
     <#
     .DESCRIPTION
@@ -613,7 +633,7 @@ function Get-BGSwResourceDetails {
                 GlobalClusterId    = [string]$c.GlobalClusterIdentifier
                 EngineMode         = [string]$c.EngineMode
                 BacktrackWindow    = [int]$c.BacktrackWindow
-                MasterSecretArn    = [string]$c.MasterUserSecretArn
+                MasterSecretArn    = (Get-RdsMasterSecretArn -Resource $c)
                 ReadReplicas       = @()
                 ClusterId          = [string]$c.DBClusterIdentifier
                 Members            = @(@($c.DBClusterMembers) | Where-Object { $_ -and $_.DBInstanceIdentifier } | ForEach-Object { [string]$_.DBInstanceIdentifier })
@@ -637,7 +657,7 @@ function Get-BGSwResourceDetails {
             GlobalClusterId    = ''
             EngineMode         = ''
             BacktrackWindow    = 0
-            MasterSecretArn    = ''
+            MasterSecretArn    = (Get-RdsMasterSecretArn -Resource $d)
             ClusterId          = [string]$d.DBClusterIdentifier
             Members            = @()
             Endpoint           = $(if ($d.Endpoint) { [string]$d.Endpoint.Address } else { '' })

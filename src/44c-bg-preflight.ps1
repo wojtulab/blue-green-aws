@@ -30,7 +30,22 @@ function global:Test-BGPreflightRequirement {
     # not listed in the group = the engine default is in effect (all of these defaults are above the minimum)
     if (-not $val) { return New-BGPreflightResult "Parameter $($Req.Parameter)" 'PASS' "engine default in effect in '$Group' (minimum $($Req.Min))" }
     $num = 0
-    if (-not [int]::TryParse([string]$val, [ref]$num)) { return New-BGPreflightResult "Parameter $($Req.Parameter)" 'WARN' "value '$val' in '$Group' is not a number" }
+    if (-not [int]::TryParse([string]$val, [ref]$num)) {
+        # AWS RDS engine default formulas like GREATEST({DBInstanceVCPU*2},8): check guaranteed integer floor
+        if ($val -match '^\s*GREATEST\s*\((.+)\)\s*$') {
+            $floor = $null
+            foreach ($part in ($Matches[1] -split ',')) {
+                $n = 0
+                if ([int]::TryParse($part.Trim(), [ref]$n)) {
+                    if ($null -eq $floor -or $n -gt $floor) { $floor = $n }
+                }
+            }
+            if ($null -ne $floor -and $floor -ge [int]$Req.Min) {
+                return New-BGPreflightResult "Parameter $($Req.Parameter)" 'PASS' "$val in '$Group' (guaranteed >= $floor, minimum $($Req.Min))"
+            }
+        }
+        return New-BGPreflightResult "Parameter $($Req.Parameter)" 'WARN' "value '$val' in '$Group' is not a number"
+    }
     if ($num -lt [int]$Req.Min) { return New-BGPreflightResult "Parameter $($Req.Parameter)" 'FAIL' "$num in '$Group' is below $($Req.Min) - raise it in a custom group and reboot the source" }
     return New-BGPreflightResult "Parameter $($Req.Parameter)" 'PASS' "$num in '$Group'"
 }
@@ -43,7 +58,7 @@ function global:Get-BGPreflightAuroraDocRows {
     if (-not $Cluster) { return @() }
     if ([string]$Cluster.GlobalClusterIdentifier) { $rows.Add((New-BGPreflightResult 'Aurora global database' 'FAIL' "member of global database '$($Cluster.GlobalClusterIdentifier)' - not supported with blue/green")) }
     if ([string]$Cluster.EngineMode -eq 'serverless') { $rows.Add((New-BGPreflightResult 'Aurora Serverless v1' 'FAIL' 'Serverless v1 clusters are not supported with blue/green')) }
-    if ([string]$Cluster.MasterUserSecretArn) { $rows.Add((New-BGPreflightResult 'Aurora master password' 'FAIL' 'managed master password (Secrets Manager) is not supported with blue/green')) }
+    if (Get-RdsMasterSecretArn -Resource $Cluster) { $rows.Add((New-BGPreflightResult 'Aurora master password' 'FAIL' 'managed master password (Secrets Manager) is not supported with blue/green')) }
     if ([int]$Cluster.BacktrackWindow -gt 0) { $rows.Add((New-BGPreflightResult 'Aurora backtrack' 'WARN' 'backtrack enabled - a forced backtrack on the blue breaks the deployment; MySQL green clusters are created without backtrack')) }
     $cid = [string]$Cluster.DBClusterIdentifier
     if ($cid) {

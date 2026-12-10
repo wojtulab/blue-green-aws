@@ -25,13 +25,19 @@
     elseif ($probe -match 'InvalidDBInstanceState|InvalidDBClusterState') { $hint = "the source is not in a state that allows a deployment (it must be 'available')." }
     elseif ($probe -match 'DBParameterGroupNotFound|DBClusterParameterGroupNotFound') { $hint = 'the chosen parameter group does not exist in this account/region.' }
     elseif ($probe -match 'QuotaExceeded') { $hint = 'an account quota is exhausted (DB instances, storage or Blue/Green deployments).' }
+    elseif ($probe -match 'Secrets Manager') { $hint = "AWS Blue/Green deployments do not support databases whose master password is managed by AWS Secrets Manager. Use in-place 'Upgrade Database Engine' instead." }
     elseif ($probe -match 'StorageTypeNotSupported|InvalidParameterCombination|InvalidParameterValue') { $hint = 'AWS rejected an option - check the instance class / storage settings in the summary above.' }
     if ($hint) { Write-Host "Hint: $hint" -ForegroundColor Yellow }
 
-    # Parameter group mismatch (e.g. lower_case_table_names): offer the comparison
-    if ($msg -match 'lower_case_table_names|SourceDatabaseNotSupported|SourceClusterNotSupported|parameter.{0,20}group|ParameterGroupFamily') {
+    # Parameter group mismatch (e.g. lower_case_table_names on MySQL/MariaDB): offer the comparison
+    if (($probe -notmatch 'Secrets Manager') -and ($msg -match 'lower_case_table_names|SourceDatabaseNotSupported|SourceClusterNotSupported|parameter.{0,20}group|ParameterGroupFamily')) {
         Write-Host ""
-        Write-Host "This error is often caused by a parameter mismatch (e.g. lower_case_table_names)." -ForegroundColor Yellow
+        $pgHint = if ($Plan -and $Plan.Engine -like '*postgres*') {
+            'This error may be caused by a source/target configuration or parameter mismatch.'
+        } else {
+            'This error is often caused by a parameter mismatch (e.g. lower_case_table_names).'
+        }
+        Write-Host $pgHint -ForegroundColor Yellow
         if ($Plan.IsAurora) {
             $tgtCpg = if ($Plan.TargetClusterParameterGroup) { $Plan.TargetClusterParameterGroup } elseif ($Plan.TargetFamily) { "default.$($Plan.TargetFamily)" } else { 'default' }
             Write-Host "  Source cluster PG : $($Plan.CurrentClusterParameterGroup)" -ForegroundColor Cyan
@@ -162,6 +168,8 @@ function New-BGDeployment-Interactive {
             $blocker = "engine '$($plan.Engine)' is not supported by RDS Blue/Green deployments (supported: $((Get-BGCreateSupportedEngines) -join ', '))."
         } elseif ($plan.ClusterId -and -not $plan.IsAurora) {
             $blocker = "'$($plan.InstanceId)' is a member of the Multi-AZ DB cluster '$($plan.ClusterId)', which this wizard does not support."
+        } elseif ($plan.MasterSecretArn) {
+            $blocker = "'$($plan.SourceId)' uses an AWS Secrets Manager managed master password, which AWS does not support for Blue/Green deployments (use in-place 'Upgrade Database Engine' instead)."
         }
         if ($blocker) {
             Write-Host "WARNING: $blocker" -ForegroundColor Yellow
@@ -480,6 +488,14 @@ function global:Test-BGDeploymentPreflight {
                 $results.Add((New-BGPreflightResult 'Multi-AZ DB cluster' 'FAIL' "the instance is a member of the Multi-AZ DB cluster '$clusterId' - not supported"))
             } else {
                 $results.Add((New-BGPreflightResult 'Multi-AZ DB cluster' 'PASS' 'not a Multi-AZ DB cluster member'))
+            }
+
+            # Managed master password in AWS Secrets Manager (RDS instances; Aurora clusters are checked in Get-BGPreflightAuroraDocRows)
+            if (-not $isAurora) {
+                $instSecretArn = Get-RdsMasterSecretArn -Resource $inst
+                if ($instSecretArn) {
+                    $results.Add((New-BGPreflightResult 'Master password' 'FAIL' "managed by AWS Secrets Manager ($instSecretArn) - AWS Blue/Green deployments do not support Secrets Manager managed passwords (use in-place Upgrade Database Engine)"))
+                }
             }
 
             # Automated backups

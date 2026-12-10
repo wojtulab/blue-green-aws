@@ -16,6 +16,7 @@
         [int]$IntervalSeconds = 10,
         [int]$FreshSeconds = 300,
         [double]$Threshold = 1,
+        [int]$ElapsedOffsetSeconds = 0,
         [scriptblock]$GetLag,
         [scriptblock]$Now,
         [scriptblock]$Wait
@@ -24,7 +25,7 @@
     $freshSeen = $false
     $last = $null
     Write-Host ""
-    Write-Host "Waiting for replica lag <= $Threshold s (check every $IntervalSeconds s, at most $(Format-BGSwDuration $MaxWaitSeconds)). ESC = abort." -ForegroundColor Cyan
+    Write-Host "Waiting for replica lag <= $Threshold s (check every $IntervalSeconds s, at most $(Format-BGSwDuration $MaxWaitSeconds)). ESC = pause (continue / force / menu)." -ForegroundColor Cyan
     $prevCtrlC = Enter-BGSwCtrlCAsInput
     try {
         while ($true) {
@@ -43,7 +44,7 @@
             if ($isFresh) { $freshSeen = $true; $last = $lag }
             $text = if ($null -ne $lag) { $lag.Text } else { 'no data' }
             $color = switch ($gate) { 'READY' { 'Green' } 'BROKEN' { 'Red' } 'BLOCKED' { 'Yellow' } default { 'DarkYellow' } }
-            Write-Host ("  [{0} elapsed, {1} left] Replica lag: {2}" -f (Format-BGSwDuration $elapsed), (Format-BGSwDuration ($MaxWaitSeconds - $elapsed)), $text) -ForegroundColor $color
+            Write-Host ("  [{0} elapsed, {1} left] Replica lag: {2}" -f (Format-BGSwDuration ($elapsed + $ElapsedOffsetSeconds)), (Format-BGSwDuration ($MaxWaitSeconds - $elapsed)), $text) -ForegroundColor $color
             if ($gate -eq 'BROKEN') {
                 # replication is not running - waiting cannot fix it, so the wait ends now
                 return [PSCustomObject]@{ Result = 'BROKEN'; LastLag = $lag; FreshSeen = $freshSeen; ElapsedSeconds = $elapsed }
@@ -466,7 +467,8 @@ function Invoke-BGSwAfterSwitchoverInteractive {
         [Parameter(Mandatory = $true)][string]$BGDeploymentId,
         [Parameter(Mandatory = $true)][string]$PreSwitchoverSourceId,
         [string]$ProductionType = 'db',
-        [string]$ExpectedEngineVersion
+        [string]$ExpectedEngineVersion,
+        [Nullable[bool]]$AutoStopOldBlue = $null
     )
     Write-Host ""
     Write-Host "  Switchover completed: '$PreSwitchoverSourceId' is now served by the former Green (new production)." -ForegroundColor Green
@@ -485,16 +487,26 @@ function Invoke-BGSwAfterSwitchoverInteractive {
 
     Write-Host ""
     $kindText = if ($old.Type -eq 'cluster') { 'Aurora cluster' } else { 'DB instance' }
-    Write-Host "  PRIORITY STEP: Stop old Blue '$($old.Id)' ($kindText) so applications cannot connect to the old database." -ForegroundColor Cyan
     if (-not $verifyOk) {
-        # W-2: verification did not pass - stopping is never a bare Enter; the default is to leave the old Blue running
+        # W-2: verification did not pass - never auto-stop blindly; explicit typed name required
+        if ($AutoStopOldBlue -eq $true) {
+            Write-Host "  Auto-stop skipped because post-switchover verification did NOT pass." -ForegroundColor Red
+        }
         $stopOld = "$(Read-Host "Verification did NOT pass. Type the name '$($old.Id)' to stop the old Blue anyway, or press Enter to leave it running")".Trim()
         $doStop = ($stopOld -ceq $old.Id)
+    } elseif ($AutoStopOldBlue -eq $true) {
+        Write-Host "  PRIORITY STEP: Auto-stopping old Blue '$($old.Id)' ($kindText) as selected before switchover..." -ForegroundColor Cyan
+        $doStop = $true
+    } elseif ($AutoStopOldBlue -eq $false) {
+        Write-Host "  Auto-stop was declined before switchover - old Blue '$($old.Id)' left running." -ForegroundColor Yellow
+        $doStop = $false
     } elseif ((Get-ProfileEnvironmentClass) -eq 'PROD') {
         # SEC-9: on PROD stopping the old Blue (the former production database) is never a bare Enter
+        Write-Host "  PRIORITY STEP: Stop old Blue '$($old.Id)' ($kindText) so applications cannot connect to the old database." -ForegroundColor Cyan
         $stopOld = "$(Read-Host "PROD: type the name '$($old.Id)' to stop the old Blue ($kindText), or press Enter to leave it running")".Trim()
         $doStop = ($stopOld -ceq $old.Id)
     } else {
+        Write-Host "  PRIORITY STEP: Stop old Blue '$($old.Id)' ($kindText) so applications cannot connect to the old database." -ForegroundColor Cyan
         $stopOld = "$(Read-Host "Stop the old Blue '$($old.Id)' ($kindText) now? (Y/n)")".Trim()
         $doStop = ($stopOld -notmatch '^(?i)(n|no)$')
     }
@@ -551,6 +563,8 @@ function Invoke-Switchover-Interactive {
     }
 
     Show-Header
+    $wantAutoStopOldBlue = Read-InstOpsYesNo -Prompt "Automatically stop the old Blue ('$sourceId') right after switchover completes? [Y/n] (default: yes)" -Default $true
+    Write-Host ""
     Write-Host "==================================================" -ForegroundColor Cyan
     Write-Host "  PRE-SWITCHOVER CHECKLIST" -ForegroundColor Cyan
     Write-Host "==================================================" -ForegroundColor Cyan
@@ -661,6 +675,7 @@ function Invoke-Switchover-Interactive {
         Write-Host "  is still AVAILABLE with all tasks COMPLETED. ESC aborts the wait." -ForegroundColor Cyan
     }
     Write-Host "  Switchover timeout: $timeout s" -ForegroundColor White
+    Write-Host "  Auto-stop old Blue after switchover: $(if ($wantAutoStopOldBlue) { 'YES (automatic with retry)' } else { 'NO (leave running)' })" -ForegroundColor $(if ($wantAutoStopOldBlue) { 'Cyan' } else { 'Yellow' })
     if ($retrySet.Retries -gt 0) { Write-Host "  If AWS rolls the switchover back: up to $($retrySet.Retries) retries, $($retrySet.DelaySeconds / 60) min apart (each after a fresh check, replica lag <= 1 s and a 60 s countdown)." -ForegroundColor White }
     # R2 restore point: asked here, with the other confirmation questions; taken right before the switchover (after any lag wait)
     $snapOnProd = ((Get-ProfileEnvironmentClass) -eq 'PROD')
@@ -684,10 +699,49 @@ function Invoke-Switchover-Interactive {
         if ($global:DryRun) {
             Write-Host "[DRY-RUN] A real run waits here up to $maxWaitMin min for a fresh replica lag <= 1 s (every 10 s), re-checks the deployment and then switches over." -ForegroundColor Magenta
         } else {
-            $w = Wait-BGSwReplicaLag -Deployment $bgObj -MaxWaitSeconds ($maxWaitMin * 60)
-            if ($w.Result -ne 'READY') {
+            $totalWaitSec = $maxWaitMin * 60
+            $elapsedSoFar = 0.0
+            $forceLagBypass = $false
+            while ($true) {
+                $remainingSec = [math]::Max(1, [int][math]::Ceiling($totalWaitSec - $elapsedSoFar))
+                $w = Wait-BGSwReplicaLag -Deployment $bgObj -MaxWaitSeconds $remainingSec -ElapsedOffsetSeconds ([int][math]::Floor($elapsedSoFar))
+                if ($w.PSObject.Properties['ElapsedSeconds'] -and $null -ne $w.ElapsedSeconds) {
+                    $elapsedSoFar += [double]$w.ElapsedSeconds
+                }
+                if ($w.Result -eq 'READY') { break }
+                if ($w.Result -eq 'ABORTED') {
+                    $lastText = if ($w.LastLag -and $w.LastLag.PSObject.Properties['Text'] -and $w.LastLag.Text) { [string]$w.LastLag.Text } elseif ($w.LastLag -and $null -ne $w.LastLag.Value) { "$($w.LastLag.Value)s" } else { 'no fresh data' }
+                    Write-Host ""
+                    Write-Host "  Wait paused (ESC pressed). Last replica lag: $lastText" -ForegroundColor Yellow
+                    Write-Host "  [C] Stay here, keep all settings, and re-check replica lag (DEFAULT)" -ForegroundColor Cyan
+                    Write-Host "  [F] Force switchover NOW (bypass script's <= 1 s lag gate; AWS still enforces timeout)" -ForegroundColor DarkYellow
+                    Write-Host "  [M] Abort and return to main menu" -ForegroundColor Red
+                    $escChoice = "$(Read-Host '  Choice [C/F/M] (Enter = C)')".Trim().ToUpper()
+                    if ($escChoice -eq 'M') {
+                        Write-Host "  Wait aborted - the switchover was NOT started." -ForegroundColor Yellow
+                        Write-Log "Switchover of $bgId not started: lag wait aborted by operator." -NoConsole
+                        Read-Host "Press Enter to menu..." | Out-Null
+                        return
+                    }
+                    if ($escChoice -eq 'F') {
+                        Write-Host ""
+                        Write-Host "  Note: AWS CLI 'switchover-blue-green-deployment' has no --force flag." -ForegroundColor Yellow
+                        Write-Host "  This bypasses only the script's CloudWatch replica-lag gate (<= 1 s) and starts the switchover now." -ForegroundColor Yellow
+                        Write-Host "  AWS will still wait for replication to catch up within the $timeout s timeout (or roll back)." -ForegroundColor Yellow
+                        $forceWord = "$(Read-Host "  Type 'FORCE' to start switchover now despite replica lag, or press Enter to resume waiting")".Trim()
+                        if ($forceWord -ceq 'FORCE') {
+                            Write-AuditLog -Arguments @("rds", "switchover-blue-green-deployment", "--blue-green-deployment-identifier", $bgId) -Result 'INFO' -Message "Switchover lag wait bypassed with FORCE (last lag: $lastText)"
+                            if ($firstBlockingIds -notcontains 'lag') { $firstBlockingIds += 'lag' }
+                            $forceLagBypass = $true
+                            break
+                        }
+                        Write-Host "  Resuming replica lag wait (all settings preserved)..." -ForegroundColor Cyan
+                        continue
+                    }
+                    Write-Host "  Resuming replica lag wait (all settings preserved)..." -ForegroundColor Cyan
+                    continue
+                }
                 switch ($w.Result) {
-                    'ABORTED' { Write-Host "  Wait aborted - the switchover was NOT started." -ForegroundColor Yellow }
                     'BROKEN'  { Write-Host "  Replication is NOT running (ReplicaLag -1) - waiting cannot fix it. The switchover was NOT started." -ForegroundColor Red }
                     'MAXWAIT' { Write-Host "  Maximum wait of $maxWaitMin min reached - the replica lag is still $($w.LastLag.Value)s. The switchover was NOT started." -ForegroundColor Yellow }
                     default   { Write-Host "  No fresh replica-lag data during the whole wait - the switchover was NOT started (never switching over blindly)." -ForegroundColor Yellow }
@@ -703,19 +757,23 @@ function Invoke-Switchover-Interactive {
             elseif ([string]$re.Deployment.Status -ne 'AVAILABLE') { $abort = "the deployment status is now $($re.Deployment.Status)" }
             elseif (-not (Test-BGSwTasksComplete $re.Deployment)) { $abort = "not all deployment tasks are COMPLETED" }
             if ($abort) {
-                Write-Host "  Replica lag is OK but $abort - the switchover was NOT started." -ForegroundColor Red
+                Write-Host "  Cannot start switchover: $abort - the switchover was NOT started." -ForegroundColor Red
                 Read-Host "Press Enter to menu..." | Out-Null
                 return
             }
-            Write-Host "  Replica lag <= 1 s and the deployment is AVAILABLE." -ForegroundColor Green
-            # DBA-8: a visible countdown; ESC cancels it (logged). The wait itself was the confirmation - nothing is retyped.
-            if (Wait-BGSwCountdown -Seconds 60 -Label 'Switchover starts automatically') {
-                Write-Log "Automatic switchover of $bgId cancelled with ESC during the countdown." -NoConsole
-                Write-Host "  Cancelled (ESC) - the switchover was NOT started." -ForegroundColor Yellow
-                Read-Host "Press Enter to menu..." | Out-Null
-                return
+            if ($forceLagBypass) {
+                Write-Host "  Deployment is AVAILABLE - starting switchover now (replica lag gate bypassed with FORCE)." -ForegroundColor Yellow
+            } else {
+                Write-Host "  Replica lag <= 1 s and the deployment is AVAILABLE." -ForegroundColor Green
+                # DBA-8: a visible countdown; ESC cancels it (logged). The wait itself was the confirmation - nothing is retyped.
+                if (Wait-BGSwCountdown -Seconds 60 -Label 'Switchover starts automatically') {
+                    Write-Log "Automatic switchover of $bgId cancelled with ESC during the countdown." -NoConsole
+                    Write-Host "  Cancelled (ESC) - the switchover was NOT started." -ForegroundColor Yellow
+                    Read-Host "Press Enter to menu..." | Out-Null
+                    return
+                }
+                Write-Host "  Starting the switchover automatically." -ForegroundColor Green
             }
-            Write-Host "  Starting the switchover automatically." -ForegroundColor Green
         }
     }
 
@@ -785,7 +843,7 @@ function Invoke-Switchover-Interactive {
         Write-Host "  - poll the deployment every 15 s for up to $($timeout + 300) s (stop on failure / rollback)" -ForegroundColor Magenta
         if ($retrySet.Retries -gt 0) { Write-Host "  - after a rollback by AWS: up to $($retrySet.Retries) retries, $($retrySet.DelaySeconds / 60) min apart (fresh check, lag <= 1 s, 60 s countdown)" -ForegroundColor Magenta }
         Write-Host "  - verify the new production '$sourceId'" -ForegroundColor Magenta
-        Write-Host "  - offer to stop the old Blue and to run the cleanup wizard" -ForegroundColor Magenta
+        Write-Host "  - $(if ($wantAutoStopOldBlue) { 'automatically stop the old Blue (with retry) and offer the cleanup wizard' } else { 'leave the old Blue running and offer the cleanup wizard' })" -ForegroundColor Magenta
         $runbookPath = Save-RdsRunbook -Title "switchover $bgName" -Checks $rows -StatePath $statePath
         Write-Host "  Runbook written: $runbookPath" -ForegroundColor Magenta
         Read-Host "Press Enter to menu..." | Out-Null
@@ -810,7 +868,7 @@ function Invoke-Switchover-Interactive {
 
     switch ($item.FinalStatus) {
         'SWITCHOVER_COMPLETED' {
-            Invoke-BGSwAfterSwitchoverInteractive -BGDeploymentId $bgId -PreSwitchoverSourceId $sourceId -ProductionType $roles.Source.Type -ExpectedEngineVersion $greenVersion
+            Invoke-BGSwAfterSwitchoverInteractive -BGDeploymentId $bgId -PreSwitchoverSourceId $sourceId -ProductionType $roles.Source.Type -ExpectedEngineVersion $greenVersion -AutoStopOldBlue $wantAutoStopOldBlue
         }
         'ROLLED_BACK' {
             Write-Host ""

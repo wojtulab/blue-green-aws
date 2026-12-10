@@ -67,6 +67,10 @@ function Show-Instance-Details {
     Write-Host "Param Groups:    $pgs" -ForegroundColor $(if ($pgPending) { 'Yellow' } else { 'White' })
     $statusColor = if ([string]$Instance.DBInstanceStatus -eq 'available') { 'Green' } elseif ([string]$Instance.DBInstanceStatus -eq 'stopped') { 'Yellow' } else { 'Cyan' }
     Write-Host "Status:          $($Instance.DBInstanceStatus)" -ForegroundColor $statusColor
+    $masterSecretArn = Get-RdsMasterSecretArn -Resource $Instance
+    if ($masterSecretArn) {
+        Write-Host "Master Password: Secrets Manager (AWS blocks Blue/Green - use in-place upgrade)" -ForegroundColor Yellow
+    }
 
     # Patching & Upgrades (OS update / pending maintenance + highest minor/major upgrade)
     $maintArns = @()

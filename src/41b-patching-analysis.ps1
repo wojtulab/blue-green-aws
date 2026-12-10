@@ -134,6 +134,7 @@ function global:Get-PatchingBGDecision {
     $family = Get-PatchingEngineFamily $Row.Engine
     if ($family -eq 'oracle') { return 'N (oracle)' }
     if ($family -in 'sqlserver', 'db2') { return 'N (engine not supported)' }
+    if ($Row.PSObject.Properties['HasMasterSecret'] -and $Row.HasMasterSecret) { return 'N (Secrets Manager)' }
     if ($Row.IsReadReplica) { return 'N (RR)' }
     if ($Row.Status -eq 'stopped') { return 'N (RDS in stopped state)' }
     if (-not $Row.HasTarget -and -not $Row.OSPending) { return 'TBD (no target version)' }
@@ -236,13 +237,15 @@ function global:Get-PatchingAnalysisRows {
             $ownedRrs += @($inst.ReadReplicaDBClusterIdentifiers | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
         }
         if ($ownedRrs.Count -gt 0) { $comments.Add("Has RR: $($ownedRrs -join ', ') - delete before BG, recreate after") }
+        $hasMasterSecret = [bool](Get-RdsMasterSecretArn -Resource $inst)
+        if ($hasMasterSecret) { $comments.Add('Master password in Secrets Manager (AWS blocks Blue/Green - use in-place upgrade)') }
         if ($greenOf.ContainsKey($id)) { $comments.Add("BG deployment exists: green $($greenOf[$id])") }
         if ($status -and $status -notin 'available', 'stopped') { $comments.Add("status: $status") }
 
         $snag = if ($map.ContainsKey($id) -and $map[$id]) { [string]$map[$id] } else { $comments.Add('no Snagview mapping'); 'N/A' }
 
         $bg = Get-PatchingBGDecision -Row ([PSCustomObject]@{
-            Engine = $inst.Engine; Status = $status; IsReadReplica = $isRR; OSPending = ($os.Count -gt 0)
+            Engine = $inst.Engine; Status = $status; IsReadReplica = $isRR; HasMasterSecret = $hasMasterSecret; OSPending = ($os.Count -gt 0)
             HasTarget = [bool]$t; OSOnly = [bool]($t -and $t.OSOnly); Target = $(if ($t) { $t.To } else { '' }); Current = $current
         })
 
@@ -798,7 +801,7 @@ function Show-PatchingAnalysis {
             Write-Host ("  {0,-24} {1,-12} {2,-14} {3,-16} {4,-3} {5,-3} {6,-36} {7,-8} {8}" -f $r.'Instance ID', $r.Engine, $r.'Current Version', $r.'Upgrade Versions', $r.'OS Update', $r.'Storage Optimization available', $r.'Blue Green needed', $r.'List change', "$($r.'Snagview name')  $($r.Comments)") -ForegroundColor $color
         }
         Write-Host ""
-        Write-Host "  BG: N for oracle / unsupported engine / RR / stopped / nothing to patch; TBD = no target version from the customer." -ForegroundColor DarkGray
+        Write-Host "  BG: N for oracle / unsupported engine / Secrets Manager / RR / stopped / nothing to patch; TBD = no target version from the customer." -ForegroundColor DarkGray
         Export-Report -Data $rows -DefaultFileName $reportName -Format CSV -TextColumns 'Current Version', 'Upgrade Versions'
     }
 }

@@ -214,7 +214,7 @@ function Get-RdsCommandRisk {
     $rollback = 'no automatic undo - check the state in AWS before repeating'
     switch ($verb) {
         'create-blue-green-deployment' { $rollback = 'delete-blue-green-deployment with --delete-target removes the green again (nothing is copied back)' }
-        'switchover-blue-green-deployment' { $irreversible = $true; $rollback = 'no switch-back in Blue/Green: the old Blue (tagged bg-old-blue) is the fast way back until it is deleted; after that restore from snapshot or backup' }
+        'switchover-blue-green-deployment' { $irreversible = $true; $rollback = 'no switch-back in Blue/Green: the old Blue (*-oldN) is the fast way back until it is deleted; after that restore from snapshot or backup' }
         'delete-blue-green-deployment' { $irreversible = $true; $rollback = 'the deployment resource is not restored - create it again (the databases stay)' }
         { $_ -in @('delete-db-instance', 'delete-db-cluster') } {
             $irreversible = $true
