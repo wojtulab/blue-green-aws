@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "4f1dd7475a90d6fcc14ae35e7185ae8c113bd384c41de4a77669ca2c5eacf270"
+      "sha256": "49e78f7fb18af99efd26e42050c9363fb73bd12db23cabe7db76bc954d069a35"
     },
     {
       "name": "10-core-base.ps1",
@@ -114,7 +114,7 @@
     },
     {
       "name": "44d-bg-read-replica.ps1",
-      "sha256": "dd9d854aefdaeca979d59425b1d722a3cddd879c0d3766806f864e1cc315ffe8"
+      "sha256": "e2dc112bc4ffad5a027cb4644dcba3e7c0d3225a1cd4872b7d46caaac971a6e1"
     },
     {
       "name": "44e-bg-read-replica.ps1",
@@ -122,7 +122,7 @@
     },
     {
       "name": "44f-read-replica-ops.ps1",
-      "sha256": "5901f1dcebad04fef570b5ee8f515f175cfeb1bf4543de176bb369a1d0083438"
+      "sha256": "af2833fb8f062dd5e4483eee8c8bfd57cb8f8ce39c3a293e0e3824eec88871e9"
     },
     {
       "name": "45-bg-monitor.ps1",

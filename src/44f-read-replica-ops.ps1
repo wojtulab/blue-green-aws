@@ -151,6 +151,48 @@ function global:Get-StandaloneReadReplicaCreateArguments {
     return $a.ToArray()
 }
 
+function global:Get-StandaloneReadReplicaPostModifyArguments {
+    <#
+    .DESCRIPTION
+    Builds aws rds modify-db-instance arguments for settings that create-db-instance-read-replica
+    cannot apply at creation time (maintenance window, backup retention, backup window, CA cert).
+    Returns @() when no post-create modify is needed.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$SourceInstance,
+        [Parameter(Mandatory = $true)][string]$ReplicaId,
+        [string]$ProfileName,
+        [string]$Region
+    )
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = [string]$global:AWSProfile }
+    if ([string]::IsNullOrWhiteSpace($Region)) {
+        try { $Region = Get-EffectiveRegion } catch { $Region = [string]$global:AWSRegion }
+    }
+
+    $extra = New-Object System.Collections.Generic.List[string]
+    if ($SourceInstance.PSObject.Properties['PreferredMaintenanceWindow'] -and $SourceInstance.PreferredMaintenanceWindow) {
+        $extra.Add('--preferred-maintenance-window'); $extra.Add([string]$SourceInstance.PreferredMaintenanceWindow)
+    }
+    if ($SourceInstance.PSObject.Properties['BackupRetentionPeriod'] -and $null -ne $SourceInstance.BackupRetentionPeriod -and [int]$SourceInstance.BackupRetentionPeriod -gt 0) {
+        $extra.Add('--backup-retention-period'); $extra.Add([string][int]$SourceInstance.BackupRetentionPeriod)
+    }
+    if ($SourceInstance.PSObject.Properties['PreferredBackupWindow'] -and $SourceInstance.PreferredBackupWindow) {
+        $extra.Add('--preferred-backup-window'); $extra.Add([string]$SourceInstance.PreferredBackupWindow)
+    }
+    if ($SourceInstance.PSObject.Properties['CACertificateIdentifier'] -and $SourceInstance.CACertificateIdentifier) {
+        $extra.Add('--ca-certificate-identifier'); $extra.Add([string]$SourceInstance.CACertificateIdentifier)
+    }
+    if ($extra.Count -eq 0) { return @() }
+
+    $a = New-Object System.Collections.Generic.List[string]
+    foreach ($x in @('rds', 'modify-db-instance', '--db-instance-identifier', $ReplicaId)) { $a.Add($x) }
+    foreach ($x in $extra) { $a.Add($x) }
+    $a.Add('--apply-immediately')
+    if ($ProfileName) { $a.Add('--profile'); $a.Add($ProfileName) }
+    if ($Region) { $a.Add('--region'); $a.Add($Region) }
+    return $a.ToArray()
+}
+
 function global:New-ReadReplica-Interactive {
     <#
     .DESCRIPTION
@@ -251,6 +293,7 @@ function global:New-ReadReplica-Interactive {
     }
 
     $createArgs = @(Get-StandaloneReadReplicaCreateArguments -SourceInstance $sourceObj -ReplicaId $replicaId -ProfileName $global:AWSProfile -Region $region)
+    $postModArgs = @(Get-StandaloneReadReplicaPostModifyArguments -SourceInstance $sourceObj -ReplicaId $replicaId -ProfileName $global:AWSProfile -Region $region)
     $pgShown = '(default)'
     if ($sourceObj.PSObject.Properties['DBParameterGroups'] -and $sourceObj.DBParameterGroups) {
         $fp = @($sourceObj.DBParameterGroups | Where-Object { $_ -and $_.DBParameterGroupName }) | Select-Object -First 1
@@ -261,6 +304,9 @@ function global:New-ReadReplica-Interactive {
     if ($sourceObj.PSObject.Properties['MaxAllocatedStorage'] -and $sourceObj.MaxAllocatedStorage -gt 0) { $storParts += "max $($sourceObj.MaxAllocatedStorage) GiB" }
     if ($sourceObj.PSObject.Properties['Iops'] -and $sourceObj.Iops -gt 0) { $storParts += "$($sourceObj.Iops) IOPS" }
     if ($sourceObj.PSObject.Properties['StorageThroughput'] -and $sourceObj.StorageThroughput -gt 0 -and ([string]$sourceObj.StorageType -ieq 'gp3')) { $storParts += "$($sourceObj.StorageThroughput) MiB/s" }
+    $bkRet = if ($sourceObj.PSObject.Properties['BackupRetentionPeriod'] -and $null -ne $sourceObj.BackupRetentionPeriod) { [int]$sourceObj.BackupRetentionPeriod } else { 0 }
+    $bkWin = if ($sourceObj.PSObject.Properties['PreferredBackupWindow'] -and $sourceObj.PreferredBackupWindow) { [string]$sourceObj.PreferredBackupWindow } else { '(default)' }
+    $caShown = if ($sourceObj.PSObject.Properties['CACertificateIdentifier'] -and $sourceObj.CACertificateIdentifier) { [string]$sourceObj.CACertificateIdentifier } else { '(default)' }
 
     Write-Host ""
     Write-Host "  Summary:" -ForegroundColor Cyan
@@ -268,12 +314,17 @@ function global:New-ReadReplica-Interactive {
     Write-Host "    Region / Class      : $(if ($region) { $region } else { '(profile default)' }) / $($sourceObj.DBInstanceClass) (MultiAZ=$($sourceObj.MultiAZ))" -ForegroundColor White
     Write-Host "    Storage             : $($storParts -join ', ')" -ForegroundColor White
     Write-Host "    Parameter Group     : $pgShown" -ForegroundColor White
+    Write-Host "    Backup / Window     : $bkRet day(s), window $bkWin" -ForegroundColor White
+    Write-Host "    CA Certificate      : $caShown" -ForegroundColor White
     Write-Host "    Deletion Protection : $(if ($sourceObj.DeletionProtection) { 'ON' } else { 'off' })" -ForegroundColor White
     Write-Host "    Enhanced Monitoring : disabled (interval 0)" -ForegroundColor Gray
     Write-Host "    Tags                : none (managed by Terraform)" -ForegroundColor Gray
     Write-Host ""
 
     Show-RdsPlannedCommand -Arguments $createArgs -Label 'Create Read Replica command'
+    if ($postModArgs.Count -gt 0) {
+        Write-Log "Planned Follow-up modify command (after replica is available): $(Format-AwsCommand -Arguments $postModArgs)" -NoConsole
+    }
     if (-not (Confirm-CriticalAction -Action 'CREATE' -Resources @($replicaId))) {
         $null = Read-Host 'Press Enter to menu...'
         return
@@ -309,6 +360,37 @@ function global:New-ReadReplica-Interactive {
         }
     } catch {
         Write-Log "Could not register Read Replica tracking: $_" -NoConsole
+    }
+
+    if ($postModArgs.Count -gt 0) {
+        $rec = Get-BGReadReplicaConfigSnapshot -PrimaryInstance $sourceObj -ReplicaInstance $sourceObj -ProfileName $global:AWSProfile -PrimaryRegion $region -ReplicaRegion $region
+        $rec.ReplicaId = $replicaId
+        $rec.ReplicaArn = ''
+        $rec.Config.DBInstanceIdentifier = $replicaId
+        $rec.Config.MonitoringInterval = 0
+        $rec.Config.MonitoringRoleArn = ''
+        $rec.Config.Tags = @()
+        $rec.Status = 'AWAITING_POST_MODIFY'
+        $rec.RecreatedAtUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $rec.PostModifyPending = $true
+        $rec.PostModifyArgs = @($postModArgs)
+        $stateDir = Get-BGReadReplicaStateDir
+        $ts = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
+        $safeName = $replicaId -replace '[^a-zA-Z0-9._-]', '_'
+        $statePath = Join-Path $stateDir "rr_${safeName}_${ts}.json"
+        $rec.StatePath = $statePath
+        Save-BGReadReplicaRecord -Record $rec -Path $statePath | Out-Null
+        $script:HeaderNotifyCache = $null
+
+        Write-Host ""
+        Write-Host "NOTE: Backup retention / backup window / maintenance window / CA cert cannot be set during creation." -ForegroundColor Yellow
+        $choice = "$(Read-Host "  [W] Wait until '$replicaId' is available and apply now, or [M] Return to menu (saved under 'Recreate Saved Read Replica')")".Trim().ToUpper()
+        if ($choice -eq 'W') {
+            Invoke-BGReadReplicaApplyPostModify -Record $rec -WaitIfNotReady | Out-Null
+            $null = Read-Host 'Press Enter to menu...'
+            return
+        }
+        Write-Host "Saved for later: open 'Recreate Saved Read Replica' -> '$replicaId' [AWAITING CONFIG] to run." -ForegroundColor Cyan
     }
 
     $null = Read-Host 'Press Enter to menu...'
