@@ -76,6 +76,27 @@ function global:Get-BGReadReplicaRecords {
     ))
 }
 
+function global:Get-BGReadReplicaActionCount {
+    <#
+    .DESCRIPTION
+    Returns the number of saved Read Replica records for the given profile that still need action:
+    either pending recreation (DELETED_PRE_BG) or awaiting post-create modify (AWAITING_POST_MODIFY /
+    PostModifyPending = $true). Used to show a [N] badge in the RDS menu.
+    #>
+    param([string]$ProfileName)
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = [string]$global:AWSProfile }
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { return 0 }
+    $recs = @(Get-BGReadReplicaRecords -ProfileName $ProfileName)
+    $cnt = 0
+    foreach ($r in $recs) {
+        $st = [string]$r.Status
+        if ($st -eq 'DELETED_PRE_BG' -or $st -eq 'AWAITING_POST_MODIFY' -or ($st -eq 'COMPLETED' -and $r.PSObject.Properties['PostModifyPending'] -and [bool]$r.PostModifyPending)) {
+            $cnt++
+        }
+    }
+    return $cnt
+}
+
 function global:Resolve-BGReadReplicaRef {
     <#
     .DESCRIPTION

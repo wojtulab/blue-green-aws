@@ -747,80 +747,100 @@ function global:Invoke-BGReadReplicaRecreate-Interactive {
         if ($r.Action -ne 'Selected') { return }
 
         $sel = $records[$r.Index]
-        $pendingMod = @(Get-BGReadReplicaPendingModifyArgs -Record $sel -ProfileName $global:AWSProfile)
-        $hasAwait = ($pendingMod.Count -gt 0)
-        $actions = New-Object System.Collections.Generic.List[object]
+        $selStatePath = [string]$sel.StatePath
+        while ($true) {
+            if ($global:RestartSessionSelection) { return }
+            if ($selStatePath -and (Test-Path -LiteralPath $selStatePath)) {
+                try {
+                    $reloadedSel = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($selStatePath, [System.Text.Encoding]::UTF8))
+                    if ($reloadedSel) {
+                        if ($reloadedSel.PSObject.Properties['StatePath']) { $reloadedSel.StatePath = $selStatePath }
+                        else { $reloadedSel | Add-Member -NotePropertyName 'StatePath' -NotePropertyValue $selStatePath -Force }
+                        $sel = $reloadedSel
+                    }
+                } catch { Write-RdsIgnored $_ }
+            }
 
-        if ($hasAwait) {
+            $pendingMod = @(Get-BGReadReplicaPendingModifyArgs -Record $sel -ProfileName $global:AWSProfile)
+            $hasAwait = ($pendingMod.Count -gt 0)
             $selReg = if ($sel.ReplicaRegion) { [string]$sel.ReplicaRegion } elseif ($sel.PrimaryRegion) { [string]$sel.PrimaryRegion } else { try { Get-EffectiveRegion } catch { [string]$global:AWSRegion } }
             $liveSt = Get-BGReadReplicaLiveStatus -ReplicaId ([string]$sel.ReplicaId) -Region $selReg
-            $readyBadge = if ($liveSt -eq 'available') { '[READY]' } else { "[not ready: $liveSt]" }
-            $actions.Add([PSCustomObject]@{ Key = 'apply'; Label = "Run awaiting commands to complete full config $readyBadge" })
-        }
-        $actions.Add([PSCustomObject]@{ Key = 'recreate'; Label = "Recreate Read Replica '$($sel.ReplicaId)' on primary '$($sel.PrimaryId)'" })
-        $actions.Add([PSCustomObject]@{ Key = 'show';     Label = "Show saved configuration & client report paths" })
-        $actions.Add([PSCustomObject]@{ Key = 'dismiss';  Label = "Mark as DISMISSED (hide from RR PENDING reminder)" })
-        $actions.Add([PSCustomObject]@{ Key = 'remove';   Label = "Remove saved entry from list (keeps client reports)" })
-        $actions.Add([PSCustomObject]@{ Key = 'back';     Label = "Back" })
 
-        $actOpts = @($actions | ForEach-Object { $_.Label })
-        $titleTag = if ($hasAwait) { 'AWAITING CONFIG' } else { [string]$sel.Status }
-        $ar = Resolve-MenuResult -Result (Show-Menu -Title "Read Replica '$($sel.ReplicaId)' [$titleTag]" -Options $actOpts) -Count $actOpts.Count -ExcludeLast 1
-        if ($ar.Action -ne 'Selected') { continue }
+            $actions = New-Object System.Collections.Generic.List[object]
+            if ($hasAwait) {
+                $readyBadge = if ($liveSt -eq 'available') { '[READY]' } else { "[not ready: $liveSt]" }
+                $actions.Add([PSCustomObject]@{ Key = 'apply'; Label = "Run awaiting commands to complete full config $readyBadge" })
+            }
+            $recreateBadge = if ($liveSt -eq 'not found') { '[READY to recreate]' } elseif ($liveSt -eq 'unknown') { '[status: unknown]' } else { "[already exists: $liveSt]" }
+            $actions.Add([PSCustomObject]@{ Key = 'recreate'; Label = "Recreate Read Replica '$($sel.ReplicaId)' on primary '$($sel.PrimaryId)' $recreateBadge" })
+            $actions.Add([PSCustomObject]@{ Key = 'show';     Label = "Show saved configuration & client report paths" })
+            $actions.Add([PSCustomObject]@{ Key = 'dismiss';  Label = "Mark as DISMISSED (hide from RR PENDING reminder)" })
+            $actions.Add([PSCustomObject]@{ Key = 'remove';   Label = "Remove saved entry from list (keeps client reports)" })
+            $actions.Add([PSCustomObject]@{ Key = 'back';     Label = "Back" })
 
-        $chosenKey = [string]$actions[$ar.Index].Key
-        switch ($chosenKey) {
-            'apply' {
-                Invoke-BGReadReplicaApplyPostModify -Record $sel | Out-Null
-                Read-Host "Press Enter to continue..." | Out-Null
-            }
-            'recreate' {
-                Invoke-BGReadReplicaRecreate -Record $sel | Out-Null
-                Read-Host "Press Enter to continue..." | Out-Null
-            }
-            'show' {
-                Show-Header
-                Write-Host "=== SAVED READ REPLICA CONFIG: $($sel.ReplicaId) ===" -ForegroundColor Cyan
-                Write-Host "Status           : $titleTag" -ForegroundColor Yellow
-                Write-Host "Primary          : $($sel.PrimaryId) ($($sel.PrimaryEngine) $($sel.PrimaryEngineVersion), VPC $($sel.PrimaryVpcId))" -ForegroundColor White
-                Write-Host "Replica VPC/Subn : $($sel.ReplicaVpcId) / $($sel.Config.DBSubnetGroupName)" -ForegroundColor White
-                Write-Host "Class / MultiAZ  : $($sel.Config.DBInstanceClass) / MultiAZ=$($sel.Config.MultiAZ) / AZ=$($sel.Config.AvailabilityZone)" -ForegroundColor White
-                Write-Host "Security Groups  : $((@($sel.Config.VpcSecurityGroupIds) -join ', '))" -ForegroundColor White
-                Write-Host "Parameter Group  : $($sel.Config.DBParameterGroupName)" -ForegroundColor White
-                Write-Host "DeletionProtect  : $($sel.Config.DeletionProtection)" -ForegroundColor White
-                Write-Host "Tags             : $(@($sel.Config.Tags).Count)" -ForegroundColor White
-                if ($hasAwait) {
-                    Write-Host "Pending Modify   : $(Format-AwsCommand -Arguments $pendingMod)" -ForegroundColor Cyan
+            $actOpts = @($actions | ForEach-Object { $_.Label })
+            $titleTag = if ($hasAwait) { 'AWAITING CONFIG' } else { [string]$sel.Status }
+            $ar = Resolve-MenuResult -Result (Show-Menu -Title "Read Replica '$($sel.ReplicaId)' [$titleTag] (F5 = refresh status)" -Options $actOpts) -Count $actOpts.Count -ExcludeLast 1
+            if ($ar.Action -eq 'Refresh') { continue }
+            if ($ar.Action -ne 'Selected') { break }
+
+            $chosenKey = [string]$actions[$ar.Index].Key
+            switch ($chosenKey) {
+                'apply' {
+                    Invoke-BGReadReplicaApplyPostModify -Record $sel | Out-Null
+                    Read-Host "Press Enter to continue..." | Out-Null
                 }
-                Write-Host "Client Report MD : $($sel.ReportMdPath)" -ForegroundColor Green
-                Write-Host "Client Report HT : $($sel.ReportHtmlPath)" -ForegroundColor Green
-                Write-Host "State JSON       : $($sel.StatePath)" -ForegroundColor DarkGray
-                Read-Host "`nPress Enter to continue..." | Out-Null
-            }
-            'dismiss' {
-                $sel.Status = 'DISMISSED'
-                $sel.PostModifyPending = $false
-                if ($sel.StatePath) { Save-BGReadReplicaRecord -Record $sel -Path $sel.StatePath | Out-Null }
-                $script:HeaderNotifyCache = $null
-                Write-Host "Marked '$($sel.ReplicaId)' as DISMISSED." -ForegroundColor Green
-                Start-Sleep -Seconds 1
-            }
-            'remove' {
-                if (Read-InstOpsYesNo -Prompt "Remove '$($sel.ReplicaId)' from saved list? (client reports in reports\ are kept) [y/N]" -Default $false) {
-                    if ($sel.StatePath -and (Test-Path -LiteralPath $sel.StatePath)) {
-                        try {
-                            Remove-Item -LiteralPath $sel.StatePath -Force
-                            $script:HeaderNotifyCache = $null
-                            Write-Host "Removed '$($sel.ReplicaId)' from saved list." -ForegroundColor Green
-                        } catch {
-                            Write-Host "Could not remove state file: $($_.Exception.Message)" -ForegroundColor Red
-                        }
-                    } else {
-                        Write-Host "State file was already removed." -ForegroundColor Yellow
+                'recreate' {
+                    Invoke-BGReadReplicaRecreate -Record $sel | Out-Null
+                    Read-Host "Press Enter to continue..." | Out-Null
+                }
+                'show' {
+                    Show-Header
+                    Write-Host "=== SAVED READ REPLICA CONFIG: $($sel.ReplicaId) ===" -ForegroundColor Cyan
+                    Write-Host "Status           : $titleTag (AWS live: $liveSt)" -ForegroundColor Yellow
+                    Write-Host "Primary          : $($sel.PrimaryId) ($($sel.PrimaryEngine) $($sel.PrimaryEngineVersion), VPC $($sel.PrimaryVpcId))" -ForegroundColor White
+                    Write-Host "Replica VPC/Subn : $($sel.ReplicaVpcId) / $($sel.Config.DBSubnetGroupName)" -ForegroundColor White
+                    Write-Host "Class / MultiAZ  : $($sel.Config.DBInstanceClass) / MultiAZ=$($sel.Config.MultiAZ) / AZ=$($sel.Config.AvailabilityZone)" -ForegroundColor White
+                    Write-Host "Security Groups  : $((@($sel.Config.VpcSecurityGroupIds) -join ', '))" -ForegroundColor White
+                    Write-Host "Parameter Group  : $($sel.Config.DBParameterGroupName)" -ForegroundColor White
+                    Write-Host "DeletionProtect  : $($sel.Config.DeletionProtection)" -ForegroundColor White
+                    Write-Host "Tags             : $(@($sel.Config.Tags).Count)" -ForegroundColor White
+                    if ($hasAwait) {
+                        Write-Host "Pending Modify   : $(Format-AwsCommand -Arguments $pendingMod)" -ForegroundColor Cyan
                     }
+                    Write-Host "Client Report MD : $($sel.ReportMdPath)" -ForegroundColor Green
+                    Write-Host "Client Report HT : $($sel.ReportHtmlPath)" -ForegroundColor Green
+                    Write-Host "State JSON       : $($sel.StatePath)" -ForegroundColor DarkGray
+                    Read-Host "`nPress Enter to continue..." | Out-Null
+                }
+                'dismiss' {
+                    $sel.Status = 'DISMISSED'
+                    $sel.PostModifyPending = $false
+                    if ($sel.StatePath) { Save-BGReadReplicaRecord -Record $sel -Path $sel.StatePath | Out-Null }
+                    $script:HeaderNotifyCache = $null
+                    Write-Host "Marked '$($sel.ReplicaId)' as DISMISSED." -ForegroundColor Green
                     Start-Sleep -Seconds 1
+                    break
+                }
+                'remove' {
+                    if (Read-InstOpsYesNo -Prompt "Remove '$($sel.ReplicaId)' from saved list? (client reports in reports\ are kept) [y/N]" -Default $false) {
+                        if ($sel.StatePath -and (Test-Path -LiteralPath $sel.StatePath)) {
+                            try {
+                                Remove-Item -LiteralPath $sel.StatePath -Force
+                                $script:HeaderNotifyCache = $null
+                                Write-Host "Removed '$($sel.ReplicaId)' from saved list." -ForegroundColor Green
+                            } catch {
+                                Write-Host "Could not remove state file: $($_.Exception.Message)" -ForegroundColor Red
+                            }
+                        } else {
+                            Write-Host "State file was already removed." -ForegroundColor Yellow
+                        }
+                        Start-Sleep -Seconds 1
+                        break
+                    }
                 }
             }
+            if ($chosenKey -in @('dismiss', 'remove') -and (-not $selStatePath -or -not (Test-Path -LiteralPath $selStatePath) -or [string]$sel.Status -eq 'DISMISSED')) { break }
         }
     }
 }

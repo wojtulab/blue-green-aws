@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "3388cbc4be570689cade9920d2a62167cbfd285636039b38a514884290826c82"
+      "sha256": "c3062f14eafe2a6ec6af8ca6f1bbdc597bc54fa7938fe79fcd00063136d174e3"
     },
     {
       "name": "10-core-base.ps1",
@@ -114,11 +114,11 @@
     },
     {
       "name": "44d-bg-read-replica.ps1",
-      "sha256": "2e18e7f8ace78676884bd47f771b0878ff98ac7ccf4bf0503171763332c552ee"
+      "sha256": "dd9d854aefdaeca979d59425b1d722a3cddd879c0d3766806f864e1cc315ffe8"
     },
     {
       "name": "44e-bg-read-replica.ps1",
-      "sha256": "44cfa8328385d75b74fb67f1ea551757d3720f1ba987a36cd7634783bc3d84c1"
+      "sha256": "e14a368146555b8225bdd07d10c6857a04ac3c9c5fb882943aa53b3f5f59dd53"
     },
     {
       "name": "44f-read-replica-ops.ps1",
@@ -154,7 +154,7 @@
     },
     {
       "name": "90-app.ps1",
-      "sha256": "b1837970ecb6a02ccb18e0f5c6093f8d143865414f3be70bbb764fb0e758bb88"
+      "sha256": "5ad9d171c2ccf37d4d27544d0a3bd5cc788cafef6931cd4431761e70eeaf6e22"
     },
     {
       "name": "90a-programs.ps1",

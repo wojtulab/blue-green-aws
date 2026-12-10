@@ -77,6 +77,8 @@ function Invoke-ShellEntryMenu {
 }
 
 function Get-RdsMenuEntries {
+    $rrActionCount = try { Get-BGReadReplicaActionCount -ProfileName $global:AWSProfile } catch { 0 }
+    $rrMenuLabel = if ($rrActionCount -gt 0) { "Recreate Saved Read Replica [$rrActionCount]" } else { "Recreate Saved Read Replica" }
     return @(
         (New-ShellMenuEntry -Label "Select Active Instance" -Command 'Select-ActiveInstance'),
         (New-ShellMenuSeparator),
@@ -102,7 +104,7 @@ function Get-RdsMenuEntries {
         (New-ShellMenuEntry -Label "Update OS" -Command 'Update-OperatingSystem'),
         (New-ShellMenuEntry -Label "Execute Switchover" -Command 'Invoke-Switchover-Interactive'),
         (New-ShellMenuEntry -Label "Batch Switchover + Stop Old Blue" -Command 'Invoke-BatchSwitchoverStop-Interactive'),
-        (New-ShellMenuEntry -Label "Recreate Saved Read Replica" -Command 'Invoke-BGReadReplicaRecreate-Interactive'),
+        (New-ShellMenuEntry -Label $rrMenuLabel -Command 'Invoke-BGReadReplicaRecreate-Interactive'),
         (New-ShellMenuEntry -Label "Apply Pending Maintenance" -Command 'Apply-PendingMaintenance'),
         (New-ShellMenuEntry -Label "Run Custom AWS Command" -Command 'Invoke-CustomAwsCommand-Interactive'),
         (New-ShellMenuSeparator),
