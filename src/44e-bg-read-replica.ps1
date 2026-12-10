@@ -401,6 +401,11 @@ function global:Invoke-BGReadReplicaRecreate {
     }
 
     # 3. Check parameter/option group compatibility if engine version changed (major upgrade)
+    $primaryPg = ''
+    if ($primaryInst.PSObject.Properties['DBParameterGroups'] -and $primaryInst.DBParameterGroups) {
+        $fp = @($primaryInst.DBParameterGroups | Where-Object { $_ -and $_.DBParameterGroupName }) | Select-Object -First 1
+        if ($fp) { $primaryPg = [string]$fp.DBParameterGroupName }
+    }
     $targetPg = [string]$c.DBParameterGroupName
     $omitPg = $false
     $targetOg = [string]$c.OptionGroupName
@@ -413,11 +418,6 @@ function global:Invoke-BGReadReplicaRecreate {
         Write-Host ""
         Write-Host "MAJOR UPGRADE DETECTED: engine family changed ($oldFam -> $newFam)." -ForegroundColor Yellow
         Write-Host "Saved parameter group '$targetPg' belongs to '$oldFam' and cannot be used on '$newFam'." -ForegroundColor Yellow
-        $primaryPg = ''
-        if ($primaryInst.PSObject.Properties['DBParameterGroups'] -and $primaryInst.DBParameterGroups) {
-            $fp = @($primaryInst.DBParameterGroups | Where-Object { $_ -and $_.DBParameterGroupName }) | Select-Object -First 1
-            if ($fp) { $primaryPg = [string]$fp.DBParameterGroupName }
-        }
         $pgPick = Select-BGCreateParameterGroup -Family $newFam -CurrentName $primaryPg
         if ($pgPick.Action -ne 'OK') {
             Write-Host "Cancelled." -ForegroundColor Yellow
@@ -434,7 +434,18 @@ function global:Invoke-BGReadReplicaRecreate {
 
     # 4. Build commands and confirm
     $createArgs = @(Get-BGReadReplicaCreateArguments -Snapshot $Record -TargetParameterGroup $targetPg -OmitParameterGroup:$omitPg -TargetOptionGroup $targetOg -OmitOptionGroup:$omitOg -ProfileName $global:AWSProfile)
-    $postModArgs = @(Get-BGReadReplicaPostModifyArguments -Snapshot $Record -ProfileName $global:AWSProfile)
+    $postModArgs = @(Get-BGReadReplicaPostModifyArguments -Snapshot $Record -ProfileName $global:AWSProfile -TargetParameterGroup $targetPg -OmitParameterGroup:$omitPg -PrimaryParameterGroup $primaryPg)
+
+    $pgCreateSupported = Test-BGReadReplicaCreateSupportsParameterGroup -Engine ([string]$c.Engine) -IsCrossRegion ([bool]$Record.IsCrossRegion)
+    $pgDisplay = if ([string]::IsNullOrWhiteSpace($targetPg)) {
+        '(default)'
+    } elseif ($pgCreateSupported) {
+        $targetPg
+    } elseif (-not [bool]$Record.IsCrossRegion -and $primaryPg -and $targetPg -ieq $primaryPg) {
+        "$targetPg (inherited from primary by AWS)"
+    } else {
+        "$targetPg (post-create modify; AWS does not accept PG at create for $($c.Engine))"
+    }
 
     Write-Host ""
     Write-Host "Recreation Summary:" -ForegroundColor Cyan
@@ -443,7 +454,7 @@ function global:Invoke-BGReadReplicaRecreate {
     Write-Host ("  Subnet Group/VPC : {0} ({1})" -f $c.DBSubnetGroupName, $c.VpcId) -ForegroundColor White
     Write-Host ("  Security Groups  : {0}" -f ((@($c.VpcSecurityGroupIds) -join ', '))) -ForegroundColor White
     Write-Host ("  Storage          : {0} (Max={1}, IOPS={2}, Thru={3})" -f $c.StorageType, $c.MaxAllocatedStorage, $c.Iops, $c.StorageThroughput) -ForegroundColor White
-    Write-Host ("  Parameter Group  : {0}" -f $(if ($targetPg) { $targetPg } else { '(default)' })) -ForegroundColor White
+    Write-Host ("  Parameter Group  : {0}" -f $pgDisplay) -ForegroundColor White
     Write-Host ("  DeletionProtect  : {0}" -f $(if ($c.DeletionProtection) { 'ON' } else { 'off' })) -ForegroundColor White
     Write-Host ("  Tags             : {0}" -f @($c.Tags).Count) -ForegroundColor White
     Write-Host ""
@@ -705,10 +716,13 @@ function global:Get-StandaloneReadReplicaCreateArguments {
     if ($SourceInstance.StorageType) {
         $a.Add('--storage-type'); $a.Add([string]$SourceInstance.StorageType)
     }
-    if ($SourceInstance.PSObject.Properties['Iops'] -and $SourceInstance.Iops -and [int]$SourceInstance.Iops -gt 0) {
+    $isGp3 = ([string]$SourceInstance.StorageType -ieq 'gp3')
+    $allocStor = if ($SourceInstance.PSObject.Properties['AllocatedStorage'] -and $SourceInstance.AllocatedStorage) { [int]$SourceInstance.AllocatedStorage } else { 0 }
+    $allowGp3Perf = if ($isGp3) { Test-BGReadReplicaSupportsGp3CustomPerf -Engine ([string]$SourceInstance.Engine) -AllocatedStorage $allocStor } else { $true }
+    if ($SourceInstance.PSObject.Properties['Iops'] -and $SourceInstance.Iops -and [int]$SourceInstance.Iops -gt 0 -and (-not $isGp3 -or $allowGp3Perf)) {
         $a.Add('--iops'); $a.Add([string][int]$SourceInstance.Iops)
     }
-    if ($SourceInstance.PSObject.Properties['StorageThroughput'] -and $SourceInstance.StorageThroughput -and [int]$SourceInstance.StorageThroughput -gt 0 -and ([string]$SourceInstance.StorageType -ieq 'gp3')) {
+    if ($isGp3 -and $allowGp3Perf -and $SourceInstance.PSObject.Properties['StorageThroughput'] -and $SourceInstance.StorageThroughput -and [int]$SourceInstance.StorageThroughput -gt 0) {
         $a.Add('--storage-throughput'); $a.Add([string][int]$SourceInstance.StorageThroughput)
     }
     if ($SourceInstance.PSObject.Properties['MaxAllocatedStorage'] -and $SourceInstance.MaxAllocatedStorage -and [int]$SourceInstance.MaxAllocatedStorage -gt 0) {
@@ -717,7 +731,9 @@ function global:Get-StandaloneReadReplicaCreateArguments {
     if ($SourceInstance.PSObject.Properties['DedicatedLogVolume'] -and [bool]$SourceInstance.DedicatedLogVolume) {
         $a.Add('--dedicated-log-volume')
     }
-    if ($pgName) { $a.Add('--db-parameter-group-name'); $a.Add($pgName) }
+    if ($pgName -and (Test-BGReadReplicaCreateSupportsParameterGroup -Engine ([string]$SourceInstance.Engine) -IsCrossRegion $false)) {
+        $a.Add('--db-parameter-group-name'); $a.Add($pgName)
+    }
     if ($ogName -and $ogName -notmatch '^default:') { $a.Add('--option-group-name'); $a.Add($ogName) }
 
     $a.Add($(if ([bool]$SourceInstance.AutoMinorVersionUpgrade) { '--auto-minor-version-upgrade' } else { '--no-auto-minor-version-upgrade' }))

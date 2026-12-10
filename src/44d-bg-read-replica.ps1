@@ -235,6 +235,41 @@ function global:Get-BGReadReplicaConfigSnapshot {
     }
 }
 
+function global:Test-BGReadReplicaCreateSupportsParameterGroup {
+    <#
+    .DESCRIPTION
+    Returns $true when AWS CreateDBInstanceReadReplica accepts --db-parameter-group-name for the given
+    engine and cross-region mode. Per AWS RDS API docs, only Oracle, Db2, and cross-Region MySQL accept
+    it at creation time; PostgreSQL, MariaDB, SQL Server, and same-Region MySQL reject it with
+    InvalidParameterCombination (same-Region replicas automatically inherit the source's parameter group).
+    #>
+    param(
+        [string]$Engine,
+        [bool]$IsCrossRegion = $false
+    )
+    $e = ([string]$Engine).ToLowerInvariant()
+    if ($e -like 'oracle*' -or $e -like 'db2*') { return $true }
+    if ($e -eq 'mysql' -and $IsCrossRegion) { return $true }
+    return $false
+}
+
+function global:Test-BGReadReplicaSupportsGp3CustomPerf {
+    <#
+    .DESCRIPTION
+    Returns $true when AWS RDS allows specifying custom --iops / --storage-throughput for gp3 storage.
+    Below the striping threshold (400 GiB for postgres/mysql/mariadb/db2, 200 GiB for oracle/sqlserver),
+    gp3 uses fixed baseline 3000 IOPS / 125 MiB/s and AWS rejects explicit --iops / --storage-throughput.
+    #>
+    param(
+        [string]$Engine,
+        [int]$AllocatedStorage
+    )
+    if ($AllocatedStorage -le 0) { return $false }
+    $e = ([string]$Engine).ToLowerInvariant()
+    $threshold = if ($e -like 'oracle*' -or $e -like 'sqlserver*') { 200 } else { 400 }
+    return ($AllocatedStorage -ge $threshold)
+}
+
 function global:Get-BGReadReplicaCreateArguments {
     <#
     .DESCRIPTION
@@ -276,8 +311,12 @@ function global:Get-BGReadReplicaCreateArguments {
     }
     if ($c.NetworkType) { $a.Add('--network-type'); $a.Add([string]$c.NetworkType) }
     if ($c.StorageType) { $a.Add('--storage-type'); $a.Add([string]$c.StorageType) }
-    if ($c.Iops -and [int]$c.Iops -gt 0) { $a.Add('--iops'); $a.Add([string][int]$c.Iops) }
-    if ($c.StorageThroughput -and [int]$c.StorageThroughput -gt 0 -and ([string]$c.StorageType -ieq 'gp3')) {
+    $isGp3 = ([string]$c.StorageType -ieq 'gp3')
+    $allowGp3Perf = if ($isGp3) { Test-BGReadReplicaSupportsGp3CustomPerf -Engine ([string]$c.Engine) -AllocatedStorage ([int]$c.AllocatedStorage) } else { $true }
+    if ($c.Iops -and [int]$c.Iops -gt 0 -and (-not $isGp3 -or $allowGp3Perf)) {
+        $a.Add('--iops'); $a.Add([string][int]$c.Iops)
+    }
+    if ($isGp3 -and $allowGp3Perf -and $c.StorageThroughput -and [int]$c.StorageThroughput -gt 0) {
         $a.Add('--storage-throughput'); $a.Add([string][int]$c.StorageThroughput)
     }
     if ($c.MaxAllocatedStorage -and [int]$c.MaxAllocatedStorage -gt 0) {
@@ -289,7 +328,7 @@ function global:Get-BGReadReplicaCreateArguments {
     }
     if ([bool]$c.DedicatedLogVolume) { $a.Add('--dedicated-log-volume') }
 
-    if (-not $OmitParameterGroup) {
+    if (-not $OmitParameterGroup -and (Test-BGReadReplicaCreateSupportsParameterGroup -Engine ([string]$c.Engine) -IsCrossRegion ([bool]$Snapshot.IsCrossRegion))) {
         $pg = if (-not [string]::IsNullOrWhiteSpace($TargetParameterGroup)) { $TargetParameterGroup } else { [string]$c.DBParameterGroupName }
         if ($pg) { $a.Add('--db-parameter-group-name'); $a.Add($pg) }
     }
@@ -336,18 +375,36 @@ function global:Get-BGReadReplicaPostModifyArguments {
     <#
     .DESCRIPTION
     Returns an aws rds modify-db-instance argument list for settings that create-db-instance-read-replica
-    cannot set at creation time (maintenance window, backup retention/window, CA certificate). Returns @()
+    cannot set at creation time (maintenance window, backup retention/window, CA certificate, and DB parameter
+    group when AWS forbids specifying it during creation and it differs from the inherited group). Returns @()
     when no post-create modify is needed.
     #>
     param(
         [Parameter(Mandatory = $true)]$Snapshot,
-        [string]$ProfileName
+        [string]$ProfileName,
+        [string]$TargetParameterGroup,
+        [switch]$OmitParameterGroup,
+        [string]$PrimaryParameterGroup
     )
     $c = $Snapshot.Config
     if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = [string]$Snapshot.Profile }
     if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = [string]$global:AWSProfile }
 
     $extra = New-Object System.Collections.Generic.List[string]
+    if (-not $OmitParameterGroup -and -not (Test-BGReadReplicaCreateSupportsParameterGroup -Engine ([string]$c.Engine) -IsCrossRegion ([bool]$Snapshot.IsCrossRegion))) {
+        $pg = if (-not [string]::IsNullOrWhiteSpace($TargetParameterGroup)) { $TargetParameterGroup } else { [string]$c.DBParameterGroupName }
+        $needsPostPg = $false
+        if ($pg) {
+            if ([bool]$Snapshot.IsCrossRegion) {
+                if ($pg -notmatch '^default\.') { $needsPostPg = $true }
+            } elseif (-not [string]::IsNullOrWhiteSpace($PrimaryParameterGroup)) {
+                if ($pg -ine $PrimaryParameterGroup) { $needsPostPg = $true }
+            }
+        }
+        if ($needsPostPg) {
+            $extra.Add('--db-parameter-group-name'); $extra.Add($pg)
+        }
+    }
     if ($c.PreferredMaintenanceWindow) {
         $extra.Add('--preferred-maintenance-window'); $extra.Add([string]$c.PreferredMaintenanceWindow)
     }
