@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "acddfac8d9cc961943bf45a4057ca75dd3f2693a74e6875a8ab2a642d248de9c"
+      "sha256": "6cce4c16c763391ee9b46ac9dfa6230877d71d73492996648412badb6fb4a381"
     },
     {
       "name": "10-core-base.ps1",
@@ -18,7 +18,7 @@
     },
     {
       "name": "20-ui.ps1",
-      "sha256": "436279dc73ebeeec0b8aba436441c27bb3666ce09925480fa0f56ae4de83f43d"
+      "sha256": "0dc89d7cd48194fbd9501030ad1306d2c541a47e151515b647a0c323e431d69c"
     },
     {
       "name": "20a-ui.ps1",
@@ -114,11 +114,15 @@
     },
     {
       "name": "44d-bg-read-replica.ps1",
-      "sha256": "59e1ab50482db07cdd1e2c3e23b18f90e06a45d5a245d0654b89efbed8a590c7"
+      "sha256": "2e18e7f8ace78676884bd47f771b0878ff98ac7ccf4bf0503171763332c552ee"
     },
     {
       "name": "44e-bg-read-replica.ps1",
-      "sha256": "021ae2be080e7490dc8a570aa65fa5a90556fc0de2b95cd6b945fcf37c2d9864"
+      "sha256": "2082c6ab40285fd888dd0920bd3e62c7853ecf9b4a46eaf66aaed596aebc5a39"
+    },
+    {
+      "name": "44f-read-replica-ops.ps1",
+      "sha256": "5901f1dcebad04fef570b5ee8f515f175cfeb1bf4543de176bb369a1d0083438"
     },
     {
       "name": "45-bg-monitor.ps1",
@@ -145,8 +149,12 @@
       "sha256": "1b3b99522c68d70d99946e3facbf3ee81a8c376aa91686e8e66e22d747a71dce"
     },
     {
+      "name": "48-custom-command.ps1",
+      "sha256": "3f30a1f76e8180df83815a31cff7f33dbbc314fe841f204d298d0f84c249f99f"
+    },
+    {
       "name": "90-app.ps1",
-      "sha256": "ecbf16a910a4322015dd04157f62245aa1942a015f1c7adf02244b3593950bac"
+      "sha256": "b1837970ecb6a02ccb18e0f5c6093f8d143865414f3be70bbb764fb0e758bb88"
     },
     {
       "name": "90a-programs.ps1",

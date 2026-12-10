@@ -62,7 +62,18 @@ function global:Get-BGReadReplicaRecords {
             Write-Log "Could not read saved Read Replica state '$($f.FullName)': $_" -NoConsole
         }
     }
-    return @($out | Sort-Object -Property @{ Expression = { [string]$_.SavedAtUtc }; Descending = $true })
+    return @($out | Sort-Object -Property @(
+        @{ Expression = {
+            $st = [string]$_.Status
+            $pm = ($_.PSObject.Properties['PostModifyPending'] -and [bool]$_.PostModifyPending -and $st -ne 'DISMISSED')
+            if ($st -eq 'DELETED_PRE_BG') { 0 }
+            elseif ($st -eq 'AWAITING_POST_MODIFY' -or $pm) { 1 }
+            elseif ($st -eq 'BACKED_UP') { 2 }
+            elseif ($st -eq 'COMPLETED') { 3 }
+            else { 4 }
+        }; Ascending = $true },
+        @{ Expression = { [string]$_.SavedAtUtc }; Descending = $true }
+    ))
 }
 
 function global:Resolve-BGReadReplicaRef {
@@ -228,6 +239,8 @@ function global:Get-BGReadReplicaConfigSnapshot {
         DeletedAtUtc         = $null
         RecreatedAtUtc       = $null
         PostModifyPending    = $false
+        PostModifyArgs       = @()
+        PostModifyCompletedAtUtc = $null
         ReportMdPath         = $null
         ReportHtmlPath       = $null
         StatePath            = $null
@@ -371,6 +384,49 @@ function global:Get-BGReadReplicaCreateArguments {
     return $a.ToArray()
 }
 
+function global:Get-BGReadReplicaPendingModifyArgs {
+    <#
+    .DESCRIPTION
+    Returns the pending post-create modify-db-instance argument array for a saved Read Replica record,
+    or @() when no post-create modify is pending. Supports both records that saved PostModifyArgs
+    explicitly and older records that only have PostModifyPending = $true.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Record,
+        [string]$ProfileName
+    )
+    if (-not $Record) { return @() }
+    $st = [string]$Record.Status
+    if ($st -eq 'DISMISSED' -or $st -eq 'DELETED_PRE_BG' -or $st -eq 'BACKED_UP') { return @() }
+    $isPending = ($st -eq 'AWAITING_POST_MODIFY') -or ($Record.PSObject.Properties['PostModifyPending'] -and [bool]$Record.PostModifyPending)
+    if (-not $isPending) { return @() }
+
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = [string]$global:AWSProfile }
+    $saved = @()
+    if ($Record.PSObject.Properties['PostModifyArgs'] -and $Record.PostModifyArgs) {
+        $saved = @($Record.PostModifyArgs | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+    }
+    if ($saved.Count -gt 0) {
+        if ($ProfileName) {
+            $out = New-Object System.Collections.Generic.List[string]
+            $hasProf = $false
+            for ($i = 0; $i -lt $saved.Count; $i++) {
+                if ($saved[$i] -eq '--profile' -and ($i + 1) -lt $saved.Count) {
+                    $out.Add('--profile'); $out.Add($ProfileName); $hasProf = $true; $i++
+                } else {
+                    $out.Add($saved[$i])
+                }
+            }
+            if (-not $hasProf) { $out.Add('--profile'); $out.Add($ProfileName) }
+            return $out.ToArray()
+        }
+        return $saved
+    }
+
+    # Backward compatibility for records created before PostModifyArgs existed
+    return @(Get-BGReadReplicaPostModifyArguments -Snapshot $Record -ProfileName $ProfileName)
+}
+
 function global:Get-BGReadReplicaPostModifyArguments {
     <#
     .DESCRIPTION
@@ -427,6 +483,49 @@ function global:Get-BGReadReplicaPostModifyArguments {
     $reg = if ($Snapshot.ReplicaRegion) { [string]$Snapshot.ReplicaRegion } else { [string]$Snapshot.PrimaryRegion }
     if ($reg) { $a.Add('--region'); $a.Add($reg) }
     return $a.ToArray()
+}
+
+function global:Get-BGReadReplicaPendingModifyArgs {
+    <#
+    .DESCRIPTION
+    Returns the pending post-create modify-db-instance argument array for a saved Read Replica record,
+    or @() when no post-create modify is pending. Supports both records that saved PostModifyArgs
+    explicitly and older records that only have PostModifyPending = $true.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Record,
+        [string]$ProfileName
+    )
+    if (-not $Record) { return @() }
+    $st = [string]$Record.Status
+    if ($st -eq 'DISMISSED' -or $st -eq 'DELETED_PRE_BG' -or $st -eq 'BACKED_UP') { return @() }
+    $isPending = ($st -eq 'AWAITING_POST_MODIFY') -or ($Record.PSObject.Properties['PostModifyPending'] -and [bool]$Record.PostModifyPending)
+    if (-not $isPending) { return @() }
+
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = [string]$global:AWSProfile }
+    $saved = @()
+    if ($Record.PSObject.Properties['PostModifyArgs'] -and $Record.PostModifyArgs) {
+        $saved = @($Record.PostModifyArgs | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+    }
+    if ($saved.Count -gt 0) {
+        if ($ProfileName) {
+            $out = New-Object System.Collections.Generic.List[string]
+            $hasProf = $false
+            for ($i = 0; $i -lt $saved.Count; $i++) {
+                if ($saved[$i] -eq '--profile' -and ($i + 1) -lt $saved.Count) {
+                    $out.Add('--profile'); $out.Add($ProfileName); $hasProf = $true; $i++
+                } else {
+                    $out.Add($saved[$i])
+                }
+            }
+            if (-not $hasProf) { $out.Add('--profile'); $out.Add($ProfileName) }
+            return $out.ToArray()
+        }
+        return $saved
+    }
+
+    # Backward compatibility for records created before PostModifyArgs existed
+    return @(Get-BGReadReplicaPostModifyArguments -Snapshot $Record -ProfileName $ProfileName)
 }
 
 function global:Export-BGReadReplicaClientReport {

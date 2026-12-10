@@ -104,6 +104,7 @@ function Get-RdsMenuEntries {
         (New-ShellMenuEntry -Label "Batch Switchover + Stop Old Blue" -Command 'Invoke-BatchSwitchoverStop-Interactive'),
         (New-ShellMenuEntry -Label "Recreate Saved Read Replica" -Command 'Invoke-BGReadReplicaRecreate-Interactive'),
         (New-ShellMenuEntry -Label "Apply Pending Maintenance" -Command 'Apply-PendingMaintenance'),
+        (New-ShellMenuEntry -Label "Run Custom AWS Command" -Command 'Invoke-CustomAwsCommand-Interactive'),
         (New-ShellMenuSeparator),
         (New-ShellMenuEntry -Label "Tag Management (SSG-MONITORING)" -Command 'Set-RDSMonitoringTag-Interactive'),
         (New-ShellMenuEntry -Label "Notification Settings & Tracker" -Command 'Show-NotificationSettings-Menu'),

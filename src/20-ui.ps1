@@ -67,17 +67,23 @@ function global:Get-Header-Lines {
                     -not ($_.PSObject.Properties['StopPrompted'] -and (ConvertTo-BGTrackerBool $_.StopPrompted))
                 }).Count
                 $nRrPending = 0
+                $nRrAwaitCfg = 0
                 foreach ($rf in $rrFiles) {
                     try {
                         $rrObj = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($rf.FullName, [System.Text.Encoding]::UTF8))
-                        if ($rrObj -and [string]$rrObj.Profile -eq [string]$global:AWSProfile -and [string]$rrObj.Status -eq 'DELETED_PRE_BG') {
-                            $nRrPending++
+                        if ($rrObj -and [string]$rrObj.Profile -eq [string]$global:AWSProfile) {
+                            $rrSt = [string]$rrObj.Status
+                            if ($rrSt -eq 'DELETED_PRE_BG') {
+                                $nRrPending++
+                            } elseif ($rrSt -eq 'AWAITING_POST_MODIFY' -or ($rrSt -eq 'COMPLETED' -and $rrObj.PSObject.Properties['PostModifyPending'] -and [bool]$rrObj.PostModifyPending)) {
+                                $nRrAwaitCfg++
+                            }
                         }
                     } catch { Write-RdsIgnored $_ }
                 }
                 $how = @(@($(if ($cfgN.EnableDesktopToast) { 'toast' }), $(if ($cfgN.EnableSound) { 'sound' })) | Where-Object { $_ }) -join '+'
                 if (-not $how) { $how = 'log only' }
-                $script:HeaderNotifyCache = @{ Key = $cacheKey; Active = $nActive; StopPending = $nStopPending; RrPending = $nRrPending; How = $how }
+                $script:HeaderNotifyCache = @{ Key = $cacheKey; Active = $nActive; StopPending = $nStopPending; RrPending = $nRrPending; RrAwaitCfg = $nRrAwaitCfg; How = $how }
             }
             if ($script:HeaderNotifyCache.Active -gt 0) {
                 $lines += Pad-Line (Get-AnsiString "   notify: $($script:HeaderNotifyCache.Active) tracked ($($script:HeaderNotifyCache.How))" -Color DarkGray) $Width
@@ -87,6 +93,9 @@ function global:Get-Header-Lines {
             }
             if ($script:HeaderNotifyCache.RrPending -gt 0) {
                 $lines += Pad-Line (Get-AnsiString "   RR PENDING: $($script:HeaderNotifyCache.RrPending) deleted read replica(s) saved for recreate (RDS -> Recreate Saved Read Replica)" -Color Yellow) $Width
+            }
+            if ($script:HeaderNotifyCache.RrAwaitCfg -gt 0) {
+                $lines += Pad-Line (Get-AnsiString "   RR CONFIG: $($script:HeaderNotifyCache.RrAwaitCfg) read replica(s) awaiting post-create modify (RDS -> Recreate Saved Read Replica)" -Color Cyan) $Width
             }
         } catch { Write-RdsIgnored $_ }
     }
