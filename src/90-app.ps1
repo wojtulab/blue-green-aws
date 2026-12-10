@@ -96,6 +96,7 @@ function Get-RdsMenuEntries {
         (New-ShellMenuSeparator),
         (New-ShellMenuEntry -Label "Create Blue/Green Deployment" -Command 'New-BGDeployment-Interactive'),
         (New-ShellMenuEntry -Label "Delete Blue/Green Deployment" -Command 'Remove-BGDeployment-Interactive'),
+        (New-ShellMenuEntry -Label "Create Read Replica" -Command 'New-ReadReplica-Interactive'),
         (New-ShellMenuEntry -Label "Monitor Deployment Status" -Command 'Monitor-BGStatus-Interactive'),
         (New-ShellMenuEntry -Label "Upgrade Database Engine" -Command 'Upgrade-Database-Interactive'),
         (New-ShellMenuEntry -Label "Update OS" -Command 'Update-OperatingSystem'),

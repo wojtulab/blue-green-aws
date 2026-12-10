@@ -802,8 +802,7 @@ Write-Host ""
     foreach ($r in $rows) { Write-Host ("  {0,-24}: {1}" -f $r.K, $r.V) -ForegroundColor $(if ($r.Chg) { 'Yellow' } else { 'Gray' }) }
     Write-Host "  (Yellow = changed vs. source, gray = unchanged)" -ForegroundColor DarkGray
     if ($Arguments) {
-        Write-Host ""
-        Write-Host "  Command: $(Format-AwsCommand -Arguments $Arguments)" -ForegroundColor DarkGray
+        Write-Log "BG Create planned command: $(Format-AwsCommand -Arguments $Arguments)" -NoConsole
     }
 }
 

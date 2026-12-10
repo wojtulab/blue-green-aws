@@ -410,19 +410,29 @@ function Invoke-BGSwDeleteOldBlue {
     if (@($d.Members).Count -gt 0) { Write-Host "  Cluster instances  : $(@($d.Members) -join ', ')" -ForegroundColor Yellow }
     Write-Host "  PRODUCTION         : $($prod.Id) - not touched" -ForegroundColor Green
 
+    if ($d.DeletionProtection -and $d.Status -eq 'stopped') {
+        # DBA-13: AWS cannot disable DeletionProtection on a stopped database; fail fast before snapshot/confirmation prompts.
+        $startCmd = if ($old.Type -eq 'cluster') { 'start-db-cluster' } else { 'start-db-instance' }
+        Write-Host "  Cannot delete '$($old.Id)': database is 'stopped' with Deletion Protection ON." -ForegroundColor Red
+        Write-Host "  Start it first ('Start Instance(s)' / $startCmd), wait until 'available', then delete again." -ForegroundColor Yellow
+        return $false
+    }
     if ($d.Status -eq 'stopping') {
         if ($global:DryRun) {
             Write-Host "  [DRY-RUN] '$($old.Id)' is stopping - a real run waits until it is stopped." -ForegroundColor Magenta
         } else {
-            Write-Host "  '$($old.Id)' is stopping - RDS can delete it only once it is stopped. Waiting (up to 20 min, ESC = cancel)..." -ForegroundColor Cyan
+            Write-Host "  '$($old.Id)' is stopping - waiting until stopped (up to 20 min, ESC = cancel)..." -ForegroundColor Cyan
             if (-not (Wait-BGSwResourceStatus -Id $old.Id -Type $old.Type -Status 'stopped' -TimeoutSeconds 1200)) {
-                Write-Host "  Cancelled - '$($old.Id)' is not stopped yet. Nothing deleted; run the cleanup again later." -ForegroundColor Yellow
+                Write-Host "  Cancelled - '$($old.Id)' is not stopped yet. Nothing deleted." -ForegroundColor Yellow
+                return $false
+            }
+            if ($d.DeletionProtection) {
+                $startCmd = if ($old.Type -eq 'cluster') { 'start-db-cluster' } else { 'start-db-instance' }
+                Write-Host "  Cannot delete '$($old.Id)': database is now 'stopped' with Deletion Protection ON." -ForegroundColor Red
+                Write-Host "  Start it first ('Start Instance(s)' / $startCmd), wait until 'available', then delete again." -ForegroundColor Yellow
                 return $false
             }
         }
-    }
-    if ($d.Status -eq 'stopped' -or $d.Status -eq 'stopping') {
-        Write-Host "  Note: if RDS refuses to change or delete the stopped database, start it, wait until it is available and retry." -ForegroundColor DarkGray
     }
 
     $window = Get-BGSwProtectionWindow -Arn $d.Arn
@@ -658,9 +668,7 @@ function Read-BGSwSwitchoverTimeout {
 }
 
 function Write-BGSwAutoStartReminder {
-    Write-Host ""
-    Write-Host "  REMINDER: AWS automatically STARTS a stopped RDS instance / Aurora cluster after 7 days." -ForegroundColor Yellow
-    Write-Host "  Delete the old Blue (cleanup wizard / 'Delete Blue/Green Deployment') or stop it again before then." -ForegroundColor Yellow
+    Write-Host "  Note: AWS auto-starts stopped DBs after 7 days - delete old Blue before then." -ForegroundColor DarkGray
 }
 
 function Resolve-BGOldBlueTarget {
@@ -894,8 +902,7 @@ function Wait-BGSwSwitchoverCompletion {
     $budget = $TimeoutSeconds + $ExtraSeconds
     $start = if ($Now) { & $Now } else { Get-Date }
     Write-Host ""
-    Write-Host "Waiting for the switchover: status every $IntervalSeconds s for up to $budget s (timeout $TimeoutSeconds s + $ExtraSeconds s)." -ForegroundColor Cyan
-    Write-Host "ESC = stop waiting (AWS continues the switchover on its own)." -ForegroundColor DarkGray
+    Write-Host "Waiting for switchover (poll every ${IntervalSeconds}s, budget $(Format-BGSwDuration $budget), ESC = stop waiting)..." -ForegroundColor Cyan
     $prevCtrlC = Enter-BGSwCtrlCAsInput
     try {
         while ($true) {
@@ -906,11 +913,11 @@ function Wait-BGSwSwitchoverCompletion {
             $elapsed = ($nowT - $start).TotalSeconds
             if ($esc) {
                 foreach ($it in $pending) { $it.FinalStatus = 'STOPPED_WAITING' }
-                Write-Host "  Stopped waiting - AWS continues the switchover on its own. Follow it in 'Monitor Deployment Status'." -ForegroundColor Yellow
+                Write-Host "  Stopped waiting (AWS continues switchover in background)." -ForegroundColor Yellow
                 break
             }
             $remaining = [math]::Max(0, $budget - $elapsed)
-            Write-Host ("  [{0} elapsed, {1} left]" -f (Format-BGSwDuration $elapsed), (Format-BGSwDuration $remaining)) -ForegroundColor DarkGray
+            $tickTag = "[{0} / -{1}]" -f (Format-BGSwDuration $elapsed), (Format-BGSwDuration $remaining)
             $authProblem = $null
             foreach ($it in $pending) {
                 $dep = $null
@@ -920,7 +927,8 @@ function Wait-BGSwSwitchoverCompletion {
                     $kind = Get-AwsErrorKind $_
                     if ($kind -eq 'Auth' -or $kind -eq 'AccessDenied') { $authProblem = $kind; break }
                     $it.PollErrors = $it.PollErrors + 1
-                    Write-Host "    $($it.BGName): status not available ($kind) - retrying" -ForegroundColor DarkYellow
+                    Write-Log "Switchover poll error ($($it.BGName)): $kind" -NoConsole
+                    Write-Host "  $tickTag $($it.BGName): poll error ($kind) - retrying" -ForegroundColor DarkYellow
                     continue
                 }
                 $it.PollErrors = 0
@@ -932,11 +940,12 @@ function Wait-BGSwSwitchoverCompletion {
                     $sd = @(@($dep.SwitchoverDetails) | Where-Object { $null -ne $_ })
                     if ($sd.Count -gt 0) {
                         $doneCount = @($sd | Where-Object { $_.Status -eq 'SWITCHOVER_COMPLETED' }).Count
-                        $members = " (members switched: $doneCount/$($sd.Count))"
+                        $members = " ($doneCount/$($sd.Count))"
                     }
                 }
                 $shown = if ($v.Status) { $v.Status } else { 'GONE' }
-                Write-Host "    $($it.BGName): $shown$members" -ForegroundColor (Get-BGSwStatusColor $v.Status)
+                Write-Log "Switchover poll $tickTag $($it.BGName): $shown$members" -NoConsole
+                Write-Host "  $tickTag $($it.BGName): $shown$members" -ForegroundColor (Get-BGSwStatusColor $v.Status)
                 if ($v.Verdict -ne 'IN_PROGRESS') {
                     $it.FinalStatus = $v.Verdict
                     $it.StatusDetails = $v.Detail

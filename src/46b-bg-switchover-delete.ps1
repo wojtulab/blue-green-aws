@@ -223,7 +223,7 @@
                 Write-Host "    $($c.StopResult)" -ForegroundColor Yellow
                 continue
             }
-            $c.StopResult = Invoke-BGSwStopOldBlueWithRetry -OldBlue $old -AutoRetries 2 -RetryDelaySeconds 20
+            $c.StopResult = Invoke-BGSwStopOldBlueWithRetry -OldBlue $old -AutoRetries 12 -RetryDelaySeconds 25
             Write-Host "    Old Blue '$($old.Id)': $($c.StopResult)" -ForegroundColor Gray
         }
         Clear-InstanceCache

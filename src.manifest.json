@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "e5f7553e29f0dd5140f55013c3a7a769ebed64d09dd67dbe0e584a6bc4d0e598"
+      "sha256": "a3f1fbcd81123ff4efb7308007bbe80f21d3612bfb8a889f2a7736d47cdef477"
     },
     {
       "name": "10-core-base.ps1",
@@ -10,7 +10,7 @@
     },
     {
       "name": "10a-core-base.ps1",
-      "sha256": "aef730805e5f1eb8cce4a89feb1b290230be8253d6293157accc83d30a75e5bd"
+      "sha256": "1b9c32312b21f27a1e18336546581bdbb9e258ea0ad551c9701061cbe93be3b4"
     },
     {
       "name": "11-core-data.ps1",
@@ -98,7 +98,7 @@
     },
     {
       "name": "44-bg-create.ps1",
-      "sha256": "48aa44c77768cfc13fceea1979c75dff07db291a45c6f54b29f9df4183eaecd0"
+      "sha256": "75638128855c20b00f72a676c4ad9945705eace03903877bec06a92a6ed32d6c"
     },
     {
       "name": "44a-bg-create.ps1",
@@ -118,7 +118,7 @@
     },
     {
       "name": "44e-bg-read-replica.ps1",
-      "sha256": "3040618e8e646d5e2acef116ec5367fe18e2d02378e997f4c19efcb480f21591"
+      "sha256": "7fc5958f87c457214429b2f5dca66871b403607f648a1e081d288adc5ca31ae4"
     },
     {
       "name": "45-bg-monitor.ps1",
@@ -130,15 +130,15 @@
     },
     {
       "name": "46-bg-switchover-delete.ps1",
-      "sha256": "9e98862598445b0237eef8cf327e48250ca15fb93cfdb61533265eb2489ac312"
+      "sha256": "d28c5bafc0bd05f5494e78a369847a167806389efb9607f533f9fef1d12c5925"
     },
     {
       "name": "46a-bg-switchover-delete.ps1",
-      "sha256": "54b72a3b44868122bb0443fe8c81038ac74578dea18342a33ada2558eb0f8322"
+      "sha256": "f6a4bbb021eddf9ac1a591fcd721b69bc4f6d1d62f0b33463613039589e25f9b"
     },
     {
       "name": "46b-bg-switchover-delete.ps1",
-      "sha256": "0b1d5710c81fab55f3f585935116205733d2056cc31493e06bc230798206ab65"
+      "sha256": "fc1fc85b4088fd48e8070fe9d44e460e25cddf7f87944cd7153cee832e778104"
     },
     {
       "name": "47-inventory.ps1",
@@ -146,7 +146,7 @@
     },
     {
       "name": "90-app.ps1",
-      "sha256": "6a73511bf0773404b50d1c497c68138fde37a45d566e50d05dc142a30c03c94a"
+      "sha256": "ecbf16a910a4322015dd04157f62245aa1942a015f1c7adf02244b3593950bac"
     },
     {
       "name": "90a-programs.ps1",

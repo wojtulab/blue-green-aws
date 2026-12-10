@@ -259,10 +259,17 @@ function Add-RdsRunbookStep {
 }
 
 function Show-RdsPlannedCommand {
-    # OPS-7 / R4: the exact command(s) of an operation, printed before its confirmation, with the undo line.
+    # OPS-7 / R4: always logs the exact command and undo line to the log file; on screen keeps output concise
+    # (full command is printed in DryRun; irreversible ops show a one-line warning).
     param([string[]]$Arguments, [string]$Label = 'Command')
     $risk = Get-RdsCommandRisk -Arguments $Arguments
-    Write-Host "  $($Label): $(Format-AwsCommand -Arguments $Arguments)" -ForegroundColor White
+    $cmdText = Format-AwsCommand -Arguments $Arguments
     $warn = if ($risk.Irreversible) { 'IRREVERSIBLE' } else { 'reversible' }
-    Write-Host "  Effect: $warn. Undo: $($risk.Rollback)" -ForegroundColor $(if ($risk.Irreversible) { 'Red' } else { 'Gray' })
+    Write-Log "Planned $($Label): $cmdText | Effect: $warn | Undo: $($risk.Rollback)" -NoConsole
+    if ($global:DryRun) {
+        Write-Host "  $($Label): $cmdText" -ForegroundColor White
+        Write-Host "  Effect: $warn. Undo: $($risk.Rollback)" -ForegroundColor $(if ($risk.Irreversible) { 'Red' } else { 'Gray' })
+    } elseif ($risk.Irreversible) {
+        Write-Host "  Warning: IRREVERSIBLE operation (full command & undo details in log)." -ForegroundColor Red
+    }
 }

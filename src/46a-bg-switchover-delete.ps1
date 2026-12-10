@@ -239,14 +239,27 @@ function Invoke-BGSwPostSwitchoverVerification {
     $verPart = if ($r.VersionOk -eq $true) { ", version $($r.ProductionVersion) OK" } elseif ($r.VersionOk -eq $false) { ", version $($r.ProductionVersion) (expected $ExpectedEngineVersion)" } else { "" }
     $r.Summary = "$prodPart$verPart"
 
+    foreach ($l in $lines) {
+        Write-Log ("Post-switchover verify [{0}] {1}" -f $l.Level, $l.Text) -NoConsole
+    }
     if ($Compact) {
         $color = if ($r.ProductionOk -and $r.VersionOk -ne $false) { 'Green' } else { 'Yellow' }
         Write-Host "    Verify: $($r.Summary)" -ForegroundColor $color
     } else {
         Write-Host ""
-        Write-Host "  POST-SWITCHOVER VERIFICATION" -ForegroundColor Cyan
-        foreach ($l in $lines) {
-            $c = switch ($l.Level) { 'OK' { 'Green' } 'WARN' { 'Yellow' } 'FAIL' { 'Red' } default { 'Gray' } }
+        Write-Host "  Post-switchover verification:" -ForegroundColor Cyan
+        $prodColor = if ($r.ProductionOk -and $r.VersionOk -ne $false) { 'Green' } else { 'Yellow' }
+        $prodTag = if ($r.ProductionOk -and $r.VersionOk -ne $false) { 'OK' } else { 'WARN' }
+        Write-Host ("  [{0,-4}] {1}" -f $prodTag, $r.Summary) -ForegroundColor $prodColor
+        if ($OldBlue) {
+            $oldTag = if ($r.OldBlueExists) { 'OK' } else { 'WARN' }
+            $oldColor = if ($r.OldBlueExists) { 'Green' } else { 'Yellow' }
+            $connNote = if ($null -ne $r.Connections -and $r.Connections -gt 0) { " (active connections: $($r.Connections))" } else { '' }
+            $oldState = if ($r.OldBlueStatus) { $r.OldBlueStatus } else { 'not found' }
+            Write-Host ("  [{0,-4}] Old Blue '{1}': {2}{3}" -f $oldTag, $OldBlue.Id, $oldState, $connNote) -ForegroundColor $oldColor
+        }
+        foreach ($l in @($lines | Where-Object { $_.Level -in @('WARN', 'FAIL') })) {
+            $c = if ($l.Level -eq 'FAIL') { 'Red' } else { 'Yellow' }
             Write-Host ("  [{0,-4}] {1}" -f $l.Level, $l.Text) -ForegroundColor $c
         }
     }
@@ -275,10 +288,6 @@ function Stop-BGSwOldBlue {
         $kind = Get-AwsErrorKind $_
         $msg = "$($_.Exception.Message)".Trim()
         Write-Log "Stopping old Blue '$($OldBlue.Id)' failed ($kind): $msg" -NoConsole
-        if ($kind -eq 'InvalidState') {
-            Write-Host "  Hint: RDS may refuse to stop a database that still belongs to a Blue/Green deployment or has read replicas -" -ForegroundColor DarkGray
-            Write-Host "  delete the deployment resource first (cleanup wizard) and stop it again." -ForegroundColor DarkGray
-        }
         return "stop failed ($kind): $msg"
     }
 }
@@ -288,13 +297,13 @@ function Invoke-BGSwStopOldBlueWithRetry {
     .DESCRIPTION
     Priority post-switchover step: stops the old Blue so applications cannot connect to stale data.
     Calls Stop-BGSwOldBlue first; on failure checks whether the old Blue is already stopping/stopped,
-    automatically retries transient post-switchover states (e.g. renaming/modifying/backing-up), and
-    with -Interactive offers a retry loop ([R] Retry now / [W] Wait & retry / [N] Skip) if it still fails.
+    automatically retries transient post-switchover states (e.g. renaming/modifying/backing-up) up to
+    12 times (~5 min default) for larger instances, and with -Interactive offers a retry loop if needed.
     #>
     param(
         [Parameter(Mandatory = $true)]$OldBlue,
-        [int]$AutoRetries = 2,
-        [int]$RetryDelaySeconds = 20,
+        [int]$AutoRetries = 12,
+        [int]$RetryDelaySeconds = 25,
         [switch]$Interactive
     )
     $res = Stop-BGSwOldBlue -OldBlue $OldBlue
@@ -314,11 +323,13 @@ function Invoke-BGSwStopOldBlueWithRetry {
         return $curState
     }
 
-    $isRetryable = ($res -match 'InvalidState|Throttling|Transient|Timeout')
+    $transientStates = @('modifying', 'renaming', 'backing-up', 'configuring-enhanced-monitoring', 'configuring-log-exports', 'maintenance', 'upgrading', 'storage-optimization', 'rebooting')
+    $isRetryable = ($res -match 'InvalidState|Throttling|Transient|Timeout') -or ($curState -in $transientStates)
     if ($AutoRetries -gt 0 -and $isRetryable) {
         for ($attempt = 1; $attempt -le $AutoRetries; $attempt++) {
-            $stateText = if ($curState) { " (current status: '$curState')" } else { '' }
-            Write-Host "  Old Blue '$($OldBlue.Id)' could not be stopped yet$stateText - waiting ${RetryDelaySeconds}s before auto-retry $attempt/$AutoRetries (ESC to skip wait)..." -ForegroundColor Yellow
+            $stateText = if ($curState) { " ($curState)" } else { '' }
+            Write-Log "Auto-stop retry $attempt/$AutoRetries for '$($OldBlue.Id)'$stateText; waiting ${RetryDelaySeconds}s." -NoConsole
+            Write-Host "  Waiting for '$($OldBlue.Id)'$stateText - retry $attempt/$AutoRetries (${RetryDelaySeconds}s, ESC to skip)..." -ForegroundColor DarkGray
             $stopKey = Wait-BGSwInterval -Seconds $RetryDelaySeconds
             if ($stopKey -eq 'Escape') { break }
             $curState = & $checkAlreadyStopped
@@ -326,11 +337,13 @@ function Invoke-BGSwStopOldBlueWithRetry {
                 Write-Host "  Old Blue '$($OldBlue.Id)' is now '$curState'." -ForegroundColor Green
                 return $curState
             }
+            # Avoid calling stop-db-instance while RDS is still in a known transient state (except on the final retry)
+            if ($attempt -lt $AutoRetries -and $curState -in $transientStates) { continue }
             $res = Stop-BGSwOldBlue -OldBlue $OldBlue
             if ($res -in @('stopping', 'stopped') -or $res -like 'dry-run*') { return $res }
             $curState = & $checkAlreadyStopped
             if ($curState -in @('stopping', 'stopped')) { return $curState }
-            if ($res -notmatch 'InvalidState|Throttling|Transient|Timeout') { break }
+            if ($res -notmatch 'InvalidState|Throttling|Transient|Timeout' -and $curState -notin $transientStates) { break }
         }
     }
 
@@ -338,12 +351,14 @@ function Invoke-BGSwStopOldBlueWithRetry {
 
     while ($true) {
         Write-Host ""
-        Write-Host "  PRIORITY: Old Blue '$($OldBlue.Id)' is STILL RUNNING ($res)!" -ForegroundColor Red
-        Write-Host "  Stopping old Blue prevents applications from connecting to stale data." -ForegroundColor Yellow
-        $ans = "$(Read-Host "  Retry stopping old Blue '$($OldBlue.Id)'? [R=Retry now (default) / W=Wait ${RetryDelaySeconds}s & retry / N=Leave running]")".Trim()
+        Write-Host "  Old Blue '$($OldBlue.Id)' could not be stopped yet$(if ($curState) { " (status: $curState)" }). Details in log." -ForegroundColor Red
+        if ($res -match 'InvalidState' -and $curState -eq 'available') {
+            Write-Host "  Hint: if RDS blocks stop due to the BG deployment or read replicas, delete the BG resource first." -ForegroundColor DarkGray
+        }
+        $ans = "$(Read-Host "  Retry stopping '$($OldBlue.Id)'? [R=Retry (default) / W=Wait ${RetryDelaySeconds}s / N=Leave running]")".Trim()
         if ($ans -match '^(?i)(n|no|s|skip)$') { return $res }
         if ($ans -match '^(?i)(w|wait)$') {
-            Write-Host "  Waiting ${RetryDelaySeconds}s before retrying stop of '$($OldBlue.Id)' (ESC to cancel wait)..." -ForegroundColor Cyan
+            Write-Host "  Waiting ${RetryDelaySeconds}s (ESC to skip)..." -ForegroundColor DarkGray
             [void](Wait-BGSwInterval -Seconds $RetryDelaySeconds)
         }
         $curState = & $checkAlreadyStopped
@@ -490,24 +505,21 @@ function Invoke-BGSwAfterSwitchoverInteractive {
     if (-not $verifyOk) {
         # W-2: verification did not pass - never auto-stop blindly; explicit typed name required
         if ($AutoStopOldBlue -eq $true) {
-            Write-Host "  Auto-stop skipped because post-switchover verification did NOT pass." -ForegroundColor Red
+            Write-Host "  Auto-stop skipped (verification failed)." -ForegroundColor Red
         }
-        $stopOld = "$(Read-Host "Verification did NOT pass. Type the name '$($old.Id)' to stop the old Blue anyway, or press Enter to leave it running")".Trim()
+        $stopOld = "$(Read-Host "Verification failed. Type '$($old.Id)' to stop old Blue anyway, or Enter to skip")".Trim()
         $doStop = ($stopOld -ceq $old.Id)
     } elseif ($AutoStopOldBlue -eq $true) {
-        Write-Host "  PRIORITY STEP: Auto-stopping old Blue '$($old.Id)' ($kindText) as selected before switchover..." -ForegroundColor Cyan
+        Write-Host "  Auto-stopping old Blue '$($old.Id)'..." -ForegroundColor Cyan
         $doStop = $true
     } elseif ($AutoStopOldBlue -eq $false) {
-        Write-Host "  Auto-stop was declined before switchover - old Blue '$($old.Id)' left running." -ForegroundColor Yellow
         $doStop = $false
     } elseif ((Get-ProfileEnvironmentClass) -eq 'PROD') {
         # SEC-9: on PROD stopping the old Blue (the former production database) is never a bare Enter
-        Write-Host "  PRIORITY STEP: Stop old Blue '$($old.Id)' ($kindText) so applications cannot connect to the old database." -ForegroundColor Cyan
-        $stopOld = "$(Read-Host "PROD: type the name '$($old.Id)' to stop the old Blue ($kindText), or press Enter to leave it running")".Trim()
+        $stopOld = "$(Read-Host "PROD: type '$($old.Id)' to stop old Blue ($kindText), or Enter to leave running")".Trim()
         $doStop = ($stopOld -ceq $old.Id)
     } else {
-        Write-Host "  PRIORITY STEP: Stop old Blue '$($old.Id)' ($kindText) so applications cannot connect to the old database." -ForegroundColor Cyan
-        $stopOld = "$(Read-Host "Stop the old Blue '$($old.Id)' ($kindText) now? (Y/n)")".Trim()
+        $stopOld = "$(Read-Host "Stop old Blue '$($old.Id)' ($kindText) now? [Y/n]")".Trim()
         $doStop = ($stopOld -notmatch '^(?i)(n|no)$')
     }
     if ($doStop) {
@@ -516,12 +528,13 @@ function Invoke-BGSwAfterSwitchoverInteractive {
         Write-Host "  Old Blue '$($old.Id)': $stopRes" -ForegroundColor $c
         Write-BGSwAutoStartReminder
     } else {
-        Write-Host "  Old Blue '$($old.Id)' left running (and costing) - applications may still connect to it; stop or delete it ASAP." -ForegroundColor Yellow
+        $whyLeft = if ($AutoStopOldBlue -eq $false) { 'auto-stop declined before switchover' } else { 'stop or delete it when ready' }
+        Write-Host "  Old Blue '$($old.Id)' left running ($whyLeft)." -ForegroundColor Yellow
     }
 
     Write-Host ""
-    $cleanup = "$(Read-Host "Run the post-switchover cleanup wizard now (delete the old Blue with a final snapshot / the Blue/Green resource)? (y/N)")".Trim()
-    if ($cleanup -match '^(?i)(y|yes)$') {
+    $runCleanup = Read-InstOpsYesNo -Prompt "Run post-switchover cleanup wizard now? [y/N] (default: no)" -Default $false
+    if ($runCleanup) {
         Start-PostSwitchoverCleanup -BGDeploymentId $BGDeploymentId -OldSourceId $old.Id -OldSourceType $old.Type -ProductionId $PreSwitchoverSourceId
     }
 }
@@ -669,14 +682,10 @@ function Invoke-Switchover-Interactive {
             Read-Host "Press Enter to menu..." | Out-Null
             return
         }
-        Write-Host ""
-        Write-Host "  After the confirmation below the tool checks the replica lag every 10 s for up to $maxWaitMin min and" -ForegroundColor Cyan
-        Write-Host "  starts the switchover WITHOUT another prompt as soon as a fresh lag <= 1 s is seen and the deployment" -ForegroundColor Cyan
-        Write-Host "  is still AVAILABLE with all tasks COMPLETED. ESC aborts the wait." -ForegroundColor Cyan
+        Write-Host "  Auto-wait: poll lag every 10s (max $maxWaitMin min), auto-switchover when lag <= 1s (ESC = pause)." -ForegroundColor Cyan
     }
-    Write-Host "  Switchover timeout: $timeout s" -ForegroundColor White
-    Write-Host "  Auto-stop old Blue after switchover: $(if ($wantAutoStopOldBlue) { 'YES (automatic with retry)' } else { 'NO (leave running)' })" -ForegroundColor $(if ($wantAutoStopOldBlue) { 'Cyan' } else { 'Yellow' })
-    if ($retrySet.Retries -gt 0) { Write-Host "  If AWS rolls the switchover back: up to $($retrySet.Retries) retries, $($retrySet.DelaySeconds / 60) min apart (each after a fresh check, replica lag <= 1 s and a 60 s countdown)." -ForegroundColor White }
+    $retrySummary = if ($retrySet.Retries -gt 0) { " | Rollback retries: $($retrySet.Retries)x every $($retrySet.DelaySeconds / 60)m" } else { '' }
+    Write-Host "  Settings: timeout ${timeout}s | auto-stop old Blue: $(if ($wantAutoStopOldBlue) { 'YES' } else { 'NO' })$retrySummary" -ForegroundColor White
     # R2 restore point: asked here, with the other confirmation questions; taken right before the switchover (after any lag wait)
     $snapOnProd = ((Get-ProfileEnvironmentClass) -eq 'PROD')
     $wantPreSnap = Read-InstOpsYesNo -Prompt $(if ($snapOnProd) { "Create a snapshot of '$sourceId' before the switchover? [Y/n] (PROD: default yes)" } else { "Create a snapshot of '$sourceId' before the switchover? (y/N)" }) -Default $snapOnProd
@@ -825,8 +834,8 @@ function Invoke-Switchover-Interactive {
         Read-Host "Press Enter to menu..." | Out-Null
         return
     }
-    Write-Host "  State before the switchover saved: $statePath" -ForegroundColor DarkGray
-    Write-Log "Starting switchover of '$bgName' ($bgId), production '$sourceId', timeout $timeout s..." -ForegroundColor Green
+    Write-Log "Pre-switchover state saved: $statePath" -NoConsole
+    Write-Log "Starting switchover of '$bgName' ($bgId), production '$sourceId', timeout ${timeout}s..." -ForegroundColor Green
     try {
         Invoke-AWS-WithRetry -Arguments @("rds", "switchover-blue-green-deployment", "--blue-green-deployment-identifier", $bgId, "--switchover-timeout", "$timeout", "--profile", $global:AWSProfile) | Out-Null
     } catch {
@@ -839,18 +848,14 @@ function Invoke-Switchover-Interactive {
 
     if ($global:DryRun) {
         Write-Host ""
-        Write-Host "[DRY-RUN] The switchover was NOT started. A real run would now:" -ForegroundColor Magenta
-        Write-Host "  - poll the deployment every 15 s for up to $($timeout + 300) s (stop on failure / rollback)" -ForegroundColor Magenta
-        if ($retrySet.Retries -gt 0) { Write-Host "  - after a rollback by AWS: up to $($retrySet.Retries) retries, $($retrySet.DelaySeconds / 60) min apart (fresh check, lag <= 1 s, 60 s countdown)" -ForegroundColor Magenta }
-        Write-Host "  - verify the new production '$sourceId'" -ForegroundColor Magenta
-        Write-Host "  - $(if ($wantAutoStopOldBlue) { 'automatically stop the old Blue (with retry) and offer the cleanup wizard' } else { 'leave the old Blue running and offer the cleanup wizard' })" -ForegroundColor Magenta
+        Write-Host "[DRY-RUN] Switchover not started. Runbook written below." -ForegroundColor Magenta
         $runbookPath = Save-RdsRunbook -Title "switchover $bgName" -Checks $rows -StatePath $statePath
-        Write-Host "  Runbook written: $runbookPath" -ForegroundColor Magenta
+        Write-Host "  Runbook: $runbookPath" -ForegroundColor Magenta
         Read-Host "Press Enter to menu..." | Out-Null
         return
     }
 
-    Write-Log "Switchover started for $bgId - waiting for completion..." -ForegroundColor Cyan
+    Write-Log "Switchover started for $bgId - waiting for completion..." -NoConsole
     $item = [PSCustomObject]@{ BGId = $bgId; BGName = $bgName; FirstBlockingIds = $firstBlockingIds; Attempts = 1; RetryNote = ''; SwitchoverError = '' }
     Wait-BGSwSwitchoverCompletion -Items @($item) -TimeoutSeconds $timeout
     if ($retrySet.Retries -gt 0) {
