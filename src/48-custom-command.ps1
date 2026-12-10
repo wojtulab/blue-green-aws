@@ -1,4 +1,4 @@
-# --- RUN CUSTOM AWS COMMAND (SAFE DIRECT AWS CLI EXECUTION WITH AUDIT & GUARDS) ---
+﻿# --- RUN CUSTOM AWS COMMAND (SAFE DIRECT AWS CLI EXECUTION WITH AUDIT & GUARDS) ---
 
 $script:CustomAwsCommandHistory = New-Object System.Collections.Generic.List[string]
 

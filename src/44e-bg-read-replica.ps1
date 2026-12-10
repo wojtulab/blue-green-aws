@@ -1,4 +1,4 @@
-# --- BLUE/GREEN READ REPLICA INTERACTIVE WORKFLOWS (PRE-BG DELETE & POST-CLEANUP RECREATE) ---
+﻿# --- BLUE/GREEN READ REPLICA INTERACTIVE WORKFLOWS (PRE-BG DELETE & POST-CLEANUP RECREATE) ---
 
 function Wait-BGReadReplicaDeleted {
     param(
@@ -516,10 +516,10 @@ function global:Invoke-BGReadReplicaRecreate {
         Write-Host ""
         Write-Host "Post-create config saved for '$rrId' (maintenance window / backups / CA cert / PG):" -ForegroundColor Yellow
         Write-Host ("  " + (Format-AwsCommand -Arguments $postModArgs)) -ForegroundColor DarkGray
-        Write-Host "  [W] Wait until '$rrId' is 'available' and run this command automatically (ESC cancels wait)" -ForegroundColor Cyan
-        Write-Host "  [M] Return to menu now - run it later via 'Recreate Saved Read Replica' [DEFAULT]" -ForegroundColor White
-        $pmChoice = "$(Read-Host 'Choice [W/M] (Enter = M)')".Trim().ToUpper()
-        if ($pmChoice -eq 'W') {
+        Write-Host "  [W] Wait until '$rrId' is 'available' and run this command automatically (ESC cancels wait) [DEFAULT]" -ForegroundColor Cyan
+        Write-Host "  [M] Return to menu now - run it later via 'Recreate Saved Read Replica'" -ForegroundColor White
+        $pmChoice = "$(Read-Host 'Choice [W/M] (Enter = W)')".Trim().ToUpper()
+        if ($pmChoice -ne 'M') {
             Invoke-BGReadReplicaApplyPostModify -Record $Record -WaitIfNotReady | Out-Null
         } else {
             Write-Host "Command saved under 'Recreate Saved Read Replica' -> '$rrId' [AWAITING CONFIG]." -ForegroundColor Cyan
@@ -563,7 +563,7 @@ function global:Wait-BGReadReplicaAvailable {
     param(
         [Parameter(Mandatory = $true)][string]$ReplicaId,
         [string]$Region,
-        [int]$TimeoutSeconds = 3600,
+        [int]$TimeoutSeconds = 21600,
         [int]$PollSeconds = 20
     )
     if ($global:DryRun) {

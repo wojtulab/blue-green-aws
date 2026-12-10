@@ -1,4 +1,4 @@
-# --- STANDALONE READ REPLICA CREATION (RDS MENU -> CREATE READ REPLICA) ---
+﻿# --- STANDALONE READ REPLICA CREATION (RDS MENU -> CREATE READ REPLICA) ---
 
 function global:Get-DefaultReadReplicaName {
     <#
@@ -125,6 +125,10 @@ function global:Get-StandaloneReadReplicaCreateArguments {
     $a.Add($(if ([bool]$SourceInstance.CopyTagsToSnapshot) { '--copy-tags-to-snapshot' } else { '--no-copy-tags-to-snapshot' }))
     $a.Add($(if ([bool]$SourceInstance.DeletionProtection) { '--deletion-protection' } else { '--no-deletion-protection' }))
     $a.Add($(if ([bool]$SourceInstance.IAMDatabaseAuthenticationEnabled) { '--enable-iam-database-authentication' } else { '--no-enable-iam-database-authentication' }))
+    # CA at create time: otherwise the replica gets the region default (rds-ca-rsa2048-g1) until the post-modify runs.
+    if ($SourceInstance.PSObject.Properties['CACertificateIdentifier'] -and $SourceInstance.CACertificateIdentifier) {
+        $a.Add('--ca-certificate-identifier'); $a.Add([string]$SourceInstance.CACertificateIdentifier)
+    }
 
     # Enhanced Monitoring explicitly disabled; no tags sent (Terraform-managed).
     $a.Add('--monitoring-interval'); $a.Add('0')
@@ -383,9 +387,9 @@ function global:New-ReadReplica-Interactive {
         $script:HeaderNotifyCache = $null
 
         Write-Host ""
-        Write-Host "NOTE: Backup retention / backup window / maintenance window / CA cert cannot be set during creation." -ForegroundColor Yellow
-        $choice = "$(Read-Host "  [W] Wait until '$replicaId' is available and apply now, or [M] Return to menu (saved under 'Recreate Saved Read Replica')")".Trim().ToUpper()
-        if ($choice -eq 'W') {
+        Write-Host "NOTE: Backup retention / backup window / maintenance window cannot be set during creation." -ForegroundColor Yellow
+        $choice = "$(Read-Host "  [W] Wait until '$replicaId' is available and apply now [DEFAULT], or [M] Return to menu (saved under 'Recreate Saved Read Replica')")".Trim().ToUpper()
+        if ($choice -ne 'M') {
             Invoke-BGReadReplicaApplyPostModify -Record $rec -WaitIfNotReady | Out-Null
             $null = Read-Host 'Press Enter to menu...'
             return

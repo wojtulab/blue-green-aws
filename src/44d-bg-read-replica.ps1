@@ -1,4 +1,4 @@
-# --- BLUE/GREEN READ REPLICA LIFECYCLE (DOCUMENT, DELETE PRE-BG, RECREATE POST-CLEANUP) ---
+﻿# --- BLUE/GREEN READ REPLICA LIFECYCLE (DOCUMENT, DELETE PRE-BG, RECREATE POST-CLEANUP) ---
 # Standard workflow when a Blue/Green primary has one or more Read Replicas:
 #   1. Document full Read Replica configuration (client reports .md + .html in reports\, JSON state in logs\read_replicas\).
 #   2. Disable DeletionProtection if enabled (remembering to restore it), delete Read Replica (--skip-final-snapshot), wait until gone.
@@ -376,6 +376,8 @@ function global:Get-BGReadReplicaCreateArguments {
     $a.Add($(if ([bool]$c.CopyTagsToSnapshot) { '--copy-tags-to-snapshot' } else { '--no-copy-tags-to-snapshot' }))
     $a.Add($(if ([bool]$c.DeletionProtection) { '--deletion-protection' } else { '--no-deletion-protection' }))
     $a.Add($(if ([bool]$c.IAMDatabaseAuthenticationEnabled) { '--enable-iam-database-authentication' } else { '--no-enable-iam-database-authentication' }))
+    # CA at create time: otherwise the replica gets the region default (rds-ca-rsa2048-g1) until the post-modify runs.
+    if ($c.CACertificateIdentifier) { $a.Add('--ca-certificate-identifier'); $a.Add([string]$c.CACertificateIdentifier) }
 
     if ($c.MonitoringInterval -and [int]$c.MonitoringInterval -gt 0) {
         $a.Add('--monitoring-interval'); $a.Add([string][int]$c.MonitoringInterval)
