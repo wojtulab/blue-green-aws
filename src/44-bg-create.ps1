@@ -1,5 +1,5 @@
 ﻿# --- CREATE BLUE/GREEN DEPLOYMENT (wizard) ---
-# Flow: source -> target engine version -> parameter group(s) -> task number / name -> advanced options
+# Flow: source -> target engine version -> parameter group(s) -> change number / name -> advanced options
 #       -> pre-flight checks (17-BG-Preflight.ps1) -> SSG-MONITORING toggle (M) -> summary + typed
 #       confirmation -> create (Invoke-AwsJson: audit, dry-run, SSO login, throttling retries).
 # Engine data: ONE Get-EngineVersionInfo for the source version (upgrade targets + family), ONE
@@ -48,7 +48,7 @@ function global:Test-BGCreateDeploymentName {
 function global:ConvertTo-BGCreateNamePart {
     <#
     .DESCRIPTION
-    Sanitises free text (task number, identifier) for use inside a deployment name: letters and digits
+    Sanitises free text (change number, identifier) for use inside a deployment name: letters and digits
     are kept, every other character becomes a hyphen, repeated hyphens are collapsed, leading/trailing
     hyphens are removed. 'JIRA_123' -> 'JIRA-123', ' CHG 1/2 ' -> 'CHG-1-2', '___' -> ''.
     #>
@@ -62,36 +62,52 @@ function global:ConvertTo-BGCreateNamePart {
 function global:Get-BGCreateDefaultName {
     <#
     .DESCRIPTION
-    Default deployment name 'bg-deployment-<source>[-<task>]' limited to -MaxLength (60) characters.
-    The source part is truncated first so the task suffix survives; the result never ends with a hyphen
+    Default deployment name 'bg-deployment-<source>[-<change>]' limited to -MaxLength (60) characters.
+    The source part is truncated first so the change suffix survives; the result never ends with a hyphen
     and always passes Get-BGCreateNameError.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$SourceId,
-        [AllowNull()][AllowEmptyString()][string]$Task,
+        [AllowNull()][AllowEmptyString()][string]$Change,
         [int]$MaxLength = 60
     )
     $prefix = 'bg-deployment-'
     $src = ConvertTo-BGCreateNamePart -Text $SourceId
     if (-not $src) { $src = 'db' }
-    $suffix = ConvertTo-BGCreateNamePart -Text $Task
+    $suffix = ConvertTo-BGCreateNamePart -Text $Change
     $tail = if ($suffix) { "-$suffix" } else { '' }
     $room = $MaxLength - $prefix.Length - $tail.Length
     if ($room -ge 1) {
         if ($src.Length -gt $room) { $src = $src.Substring(0, $room).TrimEnd('-') }
         return "$prefix$src$tail"
     }
-    # A task number this long cannot be kept whole: keep a short source part and cut the task.
+    # A change number this long cannot be kept whole: keep a short source part and cut the change.
     $src = $src.Substring(0, [math]::Min(8, $src.Length)).TrimEnd('-')
     $name = "$prefix$src$tail"
     if ($name.Length -gt $MaxLength) { $name = $name.Substring(0, $MaxLength) }
     return $name.TrimEnd('-')
 }
 
+function global:Get-BGCreateFreeName {
+    # Get-BGCreateDefaultName that is not in -ExistingNames: '<change>-2' ... '<change>-99' on a collision.
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceId,
+        [AllowNull()][AllowEmptyString()][string]$Change,
+        [AllowNull()][string[]]$ExistingNames
+    )
+    $name = Get-BGCreateDefaultName -SourceId $SourceId -Change $Change
+    if (-not $ExistingNames -or $ExistingNames -notcontains $name) { return $name }
+    for ($n = 2; $n -le 99; $n++) {
+        $alt = Get-BGCreateDefaultName -SourceId $SourceId -Change ((@($Change, "$n") | Where-Object { $_ }) -join '-')
+        if ($ExistingNames -notcontains $alt) { return $alt }
+    }
+    return $name
+}
+
 function global:ConvertTo-BGCreateTagValue {
     <#
     .DESCRIPTION
-    Task number as a tag value that is safe in the CLI shorthand syntax (Key=Task,Value=...):
+    Change number as a tag value that is safe in the CLI shorthand syntax (Key=Change,Value=...):
     letters, digits and _ . : / + @ - are kept, anything else (spaces, commas, quotes, '=') becomes '-'.
     #>
     param([AllowNull()][AllowEmptyString()][string]$Text)
@@ -135,8 +151,8 @@ function global:New-BGCreatePlan {
         StorageConfigUpgradeAvailable = $false
         UpgradeStorageConfig          = $false
         MasterSecretArn               = $null
-        TaskNumber                    = $null
-        TaskTag                       = $null
+        ChangeNumber                  = $null
+        ChangeTag                     = $null
     }
 }
 
@@ -491,21 +507,21 @@ function global:Select-BGCreateParameterGroup {
     }
 }
 
-function global:Read-BGCreateTaskNumber {
-    # Task number (remembered for the session in $global:LastBGTaskNr). Returns the trimmed text or $null.
-    Write-Host "`n[Task Reference]" -ForegroundColor Cyan
-    if ($global:LastBGTaskNr) {
-        $taskNr = Read-Host "Task number [Enter = '$global:LastBGTaskNr', 'x' to clear]"
-        if ([string]::IsNullOrWhiteSpace($taskNr)) {
-            $taskNr = $global:LastBGTaskNr
-        } elseif ("$taskNr".Trim() -eq 'x') {
-            $taskNr = ''
+function global:Read-BGCreateChangeNumber {
+    # Change number (remembered for the session in $global:LastBGChangeNr). Returns the trimmed text or $null.
+    Write-Host "`n[Change Reference]" -ForegroundColor Cyan
+    if ($global:LastBGChangeNr) {
+        $changeNr = Read-Host "Change number [Enter = '$global:LastBGChangeNr', 'x' to clear]"
+        if ([string]::IsNullOrWhiteSpace($changeNr)) {
+            $changeNr = $global:LastBGChangeNr
+        } elseif ("$changeNr".Trim() -eq 'x') {
+            $changeNr = ''
         }
     } else {
-        $taskNr = Read-Host "Task number [Enter to skip]"
+        $changeNr = Read-Host "Change number [Enter to skip]"
     }
-    $global:LastBGTaskNr = if ([string]::IsNullOrWhiteSpace($taskNr)) { $null } else { "$taskNr".Trim() }
-    return $global:LastBGTaskNr
+    $global:LastBGChangeNr = if ([string]::IsNullOrWhiteSpace($changeNr)) { $null } else { "$changeNr".Trim() }
+    return $global:LastBGChangeNr
 }
 
 function global:Read-BGCreateDeploymentName {
@@ -581,23 +597,34 @@ function global:Get-BGCreateOrderableClasses {
     .DESCRIPTION
     Unique, sorted DB instance classes orderable for an engine version
     (describe-orderable-db-instance-options). Cached per profile/region. Throws on API errors.
+    Optional filters (Change Instance Type): -LicenseModel, -StorageType and -MultiAZ (only Multi-AZ capable
+    classes) - without them the list is every class of the version, as the Blue/Green wizard uses it.
     #>
-    param([Parameter(Mandatory = $true)][string]$Engine, [Parameter(Mandatory = $true)][string]$EngineVersion, [switch]$Force)
+    param([Parameter(Mandatory = $true)][string]$Engine, [Parameter(Mandatory = $true)][string]$EngineVersion, [switch]$Force,
+        [string]$LicenseModel, [string]$StorageType, [switch]$MultiAZ)
     if (-not $script:BGCreateOrderableCache) { $script:BGCreateOrderableCache = @{} }
-    $key = "$(Get-SessionCacheKey)|$Engine|$EngineVersion"
+    $filter = if ($LicenseModel -or $StorageType -or $MultiAZ) { "_$LicenseModel-$StorageType-$(if ($MultiAZ) { 'maz' })" -replace '[^A-Za-z0-9._-]', '_' } else { '' }
+    $key = "$(Get-SessionCacheKey)|$Engine|$EngineVersion|$filter"
     if (-not $Force -and $script:BGCreateOrderableCache.ContainsKey($key)) { return $script:BGCreateOrderableCache[$key] }
     # DBO-15: the list is also kept on disk for 24 h (instance class names only - no customer data), scoped by region
     $cacheRegion = Get-EffectiveRegion
     if (-not $cacheRegion) { $cacheRegion = 'default' }
-    $diskFile = Join-Path (Join-Path $global:LogDir 'cache') ("orderable_{0}_{1}_{2}.json" -f ($cacheRegion -replace '[^A-Za-z0-9.-]', '_'), (("$Engine" -replace '[^A-Za-z0-9.-]', '_')), (("$EngineVersion" -replace '[^A-Za-z0-9.-]', '_')))
+    $diskFile = Join-Path (Join-Path $global:LogDir 'cache') ("orderable_{0}_{1}_{2}{3}.json" -f ($cacheRegion -replace '[^A-Za-z0-9.-]', '_'), (("$Engine" -replace '[^A-Za-z0-9.-]', '_')), (("$EngineVersion" -replace '[^A-Za-z0-9.-]', '_')), $filter)
     if (-not $Force -and (Test-Path -LiteralPath $diskFile) -and ((Get-Date) - (Get-Item -LiteralPath $diskFile).LastWriteTime).TotalHours -lt 24) {
         try {
             $disk = @([System.IO.File]::ReadAllText($diskFile) | ConvertFrom-Json)
             if ($disk.Count -gt 0) { $script:BGCreateOrderableCache[$key] = @($disk | ForEach-Object { [string]$_ }); return $script:BGCreateOrderableCache[$key] }
         } catch { Write-RdsIgnored $_ }
     }
-    $rows = @(Invoke-AwsJson -Arguments @('rds', 'describe-orderable-db-instance-options', '--engine', $Engine, '--engine-version', $EngineVersion,
-            '--query', 'OrderableDBInstanceOptions[].DBInstanceClass', '--profile', $global:AWSProfile))
+    $awsArgs = @('rds', 'describe-orderable-db-instance-options', '--engine', $Engine, '--engine-version', $EngineVersion)
+    if ($LicenseModel) { $awsArgs += @('--license-model', $LicenseModel) }
+    if ($StorageType -or $MultiAZ) {
+        # ponytail: storage type / Multi-AZ filtered here, not in a JMESPath filter - no quotes to survive native argument passing
+        $opts = @(Invoke-AwsJson -Arguments ($awsArgs + @('--query', 'OrderableDBInstanceOptions[].{c:DBInstanceClass,s:StorageType,m:MultiAZCapable}', '--profile', $global:AWSProfile)))
+        $rows = @($opts | Where-Object { $_ -and (-not $StorageType -or "$($_.s)" -eq $StorageType) -and (-not $MultiAZ -or "$($_.m)" -eq 'True') } | ForEach-Object { $_.c })
+    } else {
+        $rows = @(Invoke-AwsJson -Arguments ($awsArgs + @('--query', 'OrderableDBInstanceOptions[].DBInstanceClass', '--profile', $global:AWSProfile)))
+    }
     $classes = @($rows | Where-Object { $_ } | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Sort-Object -Unique |
         Sort-Object -Property @{ Expression = { Get-BGCreateInstanceClassSortKey -Class $_ } })
     $script:BGCreateOrderableCache[$key] = $classes

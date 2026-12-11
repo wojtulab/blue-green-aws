@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "329a3549b1286e9d33f34a6ece45073ab1dd7b1a3201e5b44ed1abbaef7ba358"
+      "sha256": "755f688a2006e17ad830b964bcfdc282bfc20a142e565921334b6de019753662"
     },
     {
       "name": "10-core-base.ps1",
@@ -98,15 +98,15 @@
     },
     {
       "name": "44-bg-create.ps1",
-      "sha256": "75638128855c20b00f72a676c4ad9945705eace03903877bec06a92a6ed32d6c"
+      "sha256": "4597cf6e18e40bfa634d60c05fa9e832381106069fc45b62f3707e2f89d3ed9d"
     },
     {
       "name": "44a-bg-create.ps1",
-      "sha256": "a0cda3d421a1fa14346314555a14f286bdd68beb757dc63b3f8d83e7e6f4f9c8"
+      "sha256": "3895f086136cddb3edc40b67a68469129993f46f136ad09e79dc23d300d60d17"
     },
     {
       "name": "44b-bg-create.ps1",
-      "sha256": "ee89778252901a9c0ac2b8522a383a04fafbf52046b7511b223b8c107ca1fd6e"
+      "sha256": "9f53e7d401f48303865984a7aa486f1232bd9a865da01cb7b4563b4fe5a7e6c8"
     },
     {
       "name": "44c-bg-preflight.ps1",
@@ -153,8 +153,12 @@
       "sha256": "3f30a1f76e8180df83815a31cff7f33dbbc314fe841f204d298d0f84c249f99f"
     },
     {
+      "name": "49-instance-class.ps1",
+      "sha256": "0c43f2e3744ab7a5e3984bafed24a4d9e4fa56dd83b042928d3a268c00c16ec1"
+    },
+    {
       "name": "90-app.ps1",
-      "sha256": "5ad9d171c2ccf37d4d27544d0a3bd5cc788cafef6931cd4431761e70eeaf6e22"
+      "sha256": "ad4aea73f93c359765af2cb2ae38950f683ef5712517a28b200e4b7d380411e4"
     },
     {
       "name": "90a-programs.ps1",

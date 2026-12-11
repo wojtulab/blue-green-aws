@@ -56,7 +56,8 @@
 
 function global:Register-BGCreateTracking {
     # Notifications: auto-track the new deployment (ALWAYS / ASK / DISABLED from the notification config).
-    param([Parameter(Mandatory = $true)]$Plan, [Parameter(Mandatory = $true)][string]$BgId)
+    # -NoPrompt (batch): ASK takes its default answer (track) instead of asking once per deployment.
+    param([Parameter(Mandatory = $true)]$Plan, [Parameter(Mandatory = $true)][string]$BgId, [switch]$NoPrompt)
     $displayVer = if ($Plan.TargetVersion) { [string]$Plan.TargetVersion } else { "Current ($($Plan.CurrentVersion))" }
     try {
         $notifCfg = Get-BGNotificationConfig
@@ -64,6 +65,8 @@ function global:Register-BGCreateTracking {
         if ($notifCfg.AutoTrackOnCreate -eq 'ALWAYS') {
             $shouldTrack = $true
             Write-Host "`n[Notifications] Auto-tracking enabled. You will be notified when deployment is ready." -ForegroundColor Green
+        } elseif ($notifCfg.AutoTrackOnCreate -eq 'ASK' -and $NoPrompt) {
+            $shouldTrack = $true
         } elseif ($notifCfg.AutoTrackOnCreate -eq 'ASK') {
             $ans = Read-Host "`nTrack this deployment and notify when ready (Toast + Sound)? (Y/n)"
             if ($ans -ne 'n') { $shouldTrack = $true }
@@ -83,7 +86,7 @@ function global:Invoke-BGCreateDeployment {
     Runs create-blue-green-deployment through Invoke-AwsJson (audit log, dry-run, SSO login, throttling
     retries). Dry-run: nothing is created and nothing is tracked. Returns the new deployment id or $null.
     #>
-    param([Parameter(Mandatory = $true)]$Plan, [Parameter(Mandatory = $true)][string[]]$Arguments)
+    param([Parameter(Mandatory = $true)]$Plan, [Parameter(Mandatory = $true)][string[]]$Arguments, [switch]$NoPrompt)
     Write-Log "Creating Blue/Green deployment '$($Plan.Name)'..." -ForegroundColor Green
     $result = $null
     try {
@@ -107,7 +110,7 @@ function global:Invoke-BGCreateDeployment {
     Write-Log "Deployment Created Successfully!" -ForegroundColor Cyan
     Write-Log "BG Identifier: $bgId" -ForegroundColor Yellow
     Write-Log "Use the 'Monitor' function to track progress."
-    Register-BGCreateTracking -Plan $Plan -BgId $bgId
+    Register-BGCreateTracking -Plan $Plan -BgId $bgId -NoPrompt:$NoPrompt
     return $bgId
 }
 
@@ -229,13 +232,13 @@ function New-BGDeployment-Interactive {
             if ($cmpChoice -eq 'y') { Compare-ParameterGroups -SourcePG $plan.CurrentParameterGroup -TargetPG $plan.TargetParameterGroup | Out-Null }
         }
 
-        # 4. Task number + deployment name
+        # 4. Change number + deployment name
         Show-Header
-        $task = Read-BGCreateTaskNumber
-        $plan.TaskNumber = $task
-        $plan.TaskTag = ConvertTo-BGCreateTagValue -Text $task
-        if ($task -and -not (ConvertTo-BGCreateNamePart -Text $task)) {
-            Write-Host "  The task number has no letters or digits usable in a name - the default name has no task part." -ForegroundColor DarkGray
+        $change = Read-BGCreateChangeNumber
+        $plan.ChangeNumber = $change
+        $plan.ChangeTag = ConvertTo-BGCreateTagValue -Text $change
+        if ($change -and -not (ConvertTo-BGCreateNamePart -Text $change)) {
+            Write-Host "  The change number has no letters or digits usable in a name - the default name has no change part." -ForegroundColor DarkGray
         }
         $existingNames = $null
         try {
@@ -243,13 +246,7 @@ function New-BGDeployment-Interactive {
         } catch {
             Write-Host "Could not list existing Blue/Green deployments ($(Get-AwsErrorKind $_)) - the name is checked again before creating." -ForegroundColor Yellow
         }
-        $defaultName = Get-BGCreateDefaultName -SourceId $plan.SourceId -Task $task
-        if ($existingNames -and $existingNames -contains $defaultName) {
-            for ($n = 2; $n -le 99; $n++) {
-                $alt = Get-BGCreateDefaultName -SourceId $plan.SourceId -Task ((@($task, "$n") | Where-Object { $_ }) -join '-')
-                if ($existingNames -notcontains $alt) { $defaultName = $alt; break }
-            }
-        }
+        $defaultName = Get-BGCreateFreeName -SourceId $plan.SourceId -Change $change -ExistingNames $existingNames
         $nameResult = Read-BGCreateDeploymentName -DefaultName $defaultName -ExistingNames $existingNames
         if ($nameResult.Action -ne 'OK') { return }
         $plan.Name = $nameResult.Name

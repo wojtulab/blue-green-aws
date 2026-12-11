@@ -59,3 +59,104 @@
 
     Export-Report -Data $diffs -DefaultFileName "PG-Compare-$SourcePG-vs-$TargetPG"
 }
+
+function New-BGOsPatchBatch-Interactive {
+    <#
+    .DESCRIPTION
+    RDS Management -> "BG Deployment (multi OS patching only)": change number -> instances (Space) -> summary -> Enter.
+    Each deployment keeps the source as it is (no target version, parameter group, class, storage, tags or
+    SSG-MONITORING change): AWS builds the green environment on the current OS. No pre-flight: a source AWS
+    refuses is reported and the others go on. Instances with Read Replicas, and replicas themselves, are
+    deselected (the replica procedure is in 'Create Blue/Green Deployment'). Aurora members = one deployment per cluster.
+    #>
+    if (-not (Assert-WritableProfile 'Create Blue/Green deployment')) { $null = Read-Host 'Press Enter to menu...'; return }
+    try {
+        Show-Header
+        Write-Host "=== BG DEPLOYMENT (MULTI OS PATCHING ONLY) ===" -ForegroundColor Cyan
+        Write-Host "Green = the same engine version, parameter group, class and storage; AWS builds it on the current OS." -ForegroundColor Gray
+        $change = Read-BGCreateChangeNumber
+        $title = if ($change) { "BG OS patching - change $change (Space = select, Enter = continue)" } else { 'BG OS patching (Space = select, Enter = continue)' }
+        $picked = Select-MultipleInstances -Title $title
+        if (-not $picked) { return }
+
+        Write-Host "Reading the selected instances..." -ForegroundColor Cyan
+        $names = [System.Collections.Generic.List[string]]::new()
+        try {
+            foreach ($bg in @(Get-BlueGreenDeployments -Force -ThrowOnError)) { if ($bg -and $bg.BlueGreenDeploymentName) { $names.Add([string]$bg.BlueGreenDeploymentName) } }
+        } catch {
+            Write-Host "Could not list existing Blue/Green deployments ($(Get-AwsErrorKind $_)) - AWS rejects a duplicate name." -ForegroundColor Yellow
+        }
+        # ponytail: one account-wide describe-pending-maintenance-actions; '?' when it fails (the deployments do not depend on it)
+        $osArns = @{}
+        try {
+            foreach ($m in @(Get-PendingMaintenanceFlat)) { if ($m -and $m.Action -eq 'system-update') { $osArns[[string]$m.ResourceArn] = $true } }
+        } catch { $osArns = $null }
+
+        $plans = [System.Collections.Generic.List[object]]::new()
+        $skipped = [System.Collections.Generic.List[string]]::new()
+        foreach ($inst in @($picked)) {
+            $id = [string]$inst.DBInstanceIdentifier
+            $rr = @(@($inst.ReadReplicaDBInstanceIdentifiers) | Where-Object { $_ })
+            if ($rr.Count -gt 0) { $skipped.Add("$id - has Read Replica(s) $($rr -join ', '): use 'Create Blue/Green Deployment'"); continue }
+            if ($inst.ReadReplicaSourceDBInstanceIdentifier) { $skipped.Add("$id - is a Read Replica of $($inst.ReadReplicaSourceDBInstanceIdentifier): use 'Create Blue/Green Deployment'"); continue }
+            try { $plan = Initialize-BGCreatePlan -Instance $inst }
+            catch { $skipped.Add("$id - could not read the details ($(Get-AwsErrorKind $_)): $($_.Exception.Message)"); continue }
+            $os = if ($null -eq $osArns) { '?' } elseif ($osArns[[string]$inst.DBInstanceArn] -or $osArns[[string]$plan.SourceArn]) { 'pending' } else { 'none' }
+            $dup = @($plans | Where-Object { $_.SourceArn -eq $plan.SourceArn })[0]
+            if ($dup) {
+                if ($os -eq 'pending') { $dup.OsUpdate = 'pending' }
+                continue
+            }
+            $plan | Add-Member -NotePropertyName OsUpdate -NotePropertyValue $os
+            $plan.ChangeNumber = $change
+            $plan.Name = Get-BGCreateFreeName -SourceId $plan.SourceId -Change $change -ExistingNames $names.ToArray()
+            $names.Add($plan.Name)
+            $plans.Add($plan)
+        }
+
+        Show-Header
+        Write-Host "=== BG DEPLOYMENT (MULTI OS PATCHING ONLY) - SUMMARY ===" -ForegroundColor Cyan
+        Write-Host "Change: $(if ($change) { $change } else { '(none)' })" -ForegroundColor White
+        Write-Host ""
+        if ($plans.Count -gt 0) {
+            Write-Host ("  {0,-34} {1,-26} {2,-10} {3}" -f 'Source', 'Engine', 'OS update', 'Deployment name') -ForegroundColor White
+            foreach ($p in $plans) {
+                $color = switch ($p.OsUpdate) { 'pending' { 'Green' } 'none' { 'Yellow' } default { 'Gray' } }
+                Write-Host ("  {0,-34} {1,-26} {2,-10} {3}" -f $p.SourceId, "$($p.Engine) $($p.CurrentVersion)", $p.OsUpdate, $p.Name) -ForegroundColor $color
+            }
+            if (@($plans | Where-Object { $_.OsUpdate -eq 'none' }).Count -gt 0) {
+                Write-Host "  'none' = no pending OS update (system-update) on that source: its green brings no OS change." -ForegroundColor Yellow
+            }
+        }
+        if ($skipped.Count -gt 0) {
+            Write-Host ""
+            Write-Host "Deselected:" -ForegroundColor Yellow
+            foreach ($s in $skipped) { Write-Host "  $s" -ForegroundColor Yellow }
+        }
+        Write-Host ""
+        if ($plans.Count -eq 0) {
+            Write-Host "Nothing to create." -ForegroundColor Yellow
+            $null = Read-Host 'Press Enter to menu...'
+            return
+        }
+        $ans = "$(Read-Host "Enter = create $($plans.Count) deployment(s), anything else = cancel")".Trim()
+        if ($ans) { Write-Host "Cancelled - nothing created." -ForegroundColor Yellow; $null = Read-Host 'Press Enter to menu...'; return }
+
+        $created = 0
+        $failed = [System.Collections.Generic.List[string]]::new()
+        foreach ($p in $plans) {
+            Write-Host ""
+            $bgId = Invoke-BGCreateDeployment -Plan $p -Arguments (Get-BGCreateCommandArguments -Plan $p) -NoPrompt
+            if ($bgId) { $created++ } elseif (-not $global:DryRun) { $failed.Add($p.SourceId) }
+        }
+        Write-Host ""
+        Write-Host "Created: $created of $($plans.Count)" -ForegroundColor $(if ($failed.Count -eq 0) { 'Green' } else { 'Yellow' })
+        if ($failed.Count -gt 0) { Write-Host "Failed (see the errors above): $($failed -join ', ')" -ForegroundColor Red }
+        if ($skipped.Count -gt 0) { Write-Host "Deselected: $($skipped.Count) (listed in the summary)" -ForegroundColor Yellow }
+        $null = Read-Host 'Press Enter to menu...'
+    } catch {
+        Write-Log "Unexpected error in BG OS patching ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
+        if ($_.ScriptStackTrace) { Write-Log "Script Stack Trace:`n$($_.ScriptStackTrace)" -NoConsole }
+        $null = Read-Host 'Press Enter to menu...'
+    }
+}

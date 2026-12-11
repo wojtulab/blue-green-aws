@@ -20,11 +20,13 @@ Interactive PowerShell tool for managing AWS RDS instances, Blue/Green deploymen
 
 | Feature | Description |
 |---------|-------------|
-| **Create Blue/Green Deployment** | Interactive wizard with engine version and parameter group selection; optimized pre-load (engine versions ~3-5s, parameter groups load in background) |
+| **Create Blue/Green Deployment** | Interactive wizard (change number, engine version, parameter group selection); optimized pre-load (engine versions ~3-5s, parameter groups load in background) |
+| **BG Deployment (multi OS patching only)** | Change number, Space-select several instances, summary, Enter: one plain deployment per source (same version, parameter group, class, storage; no tags) so AWS builds green on the current OS. Instances with Read Replicas are deselected (use the wizard) |
 | **Monitor Deployment Status** | Full dashboard: status, tasks checklist, replica lag, engine versions, elapsed time |
 | **Execute Switchover** | Promote Green to production with safety checks |
 | **Delete Blue/Green Deployment** | Pre-deletion replica lag check, auto-disable deletion protection |
 | **Upgrade Database Engine** | Guided version upgrade workflow |
+| **Change Instance Type** | Pick an instance, then its new class from a filtered list of the classes AWS offers for its engine version, license, storage type and Multi-AZ; apply now or in the maintenance window |
 | **Update OS** | Batch system-update application with safeguards |
 | **Notifications & Tracker** | Desktop Toast & sound alert on `AVAILABLE`/`FAILED`; isolated tracking of user deployments with auto-retention |
 
