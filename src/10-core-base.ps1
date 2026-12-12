@@ -193,8 +193,7 @@ Invoke-ConsoleWindowMode
 $global:AWSProfile = $null
 $global:AWSAccountId = $null
 $global:AWSRegion = $null            # $null = the profile's own default region
-$global:SelectedInstance = $null
-$global:SelectedEC2 = $null
+$global:SelectedInstance = $null   # instance of the open Instance Reports submenu
 $global:DryRun = $false              # when $true, mutating AWS calls are only printed + audited
 # Region variables inherited from the user's environment - restored when a region override is cleared
 $global:OriginalRegionEnv = @{ AWS_REGION = $env:AWS_REGION; AWS_DEFAULT_REGION = $env:AWS_DEFAULT_REGION }

@@ -36,6 +36,55 @@
         return $currentItems[$r.Index]
     }
 }
+
+function Get-InstOpsBGRoleLabel {
+    # Blue/Green role of an instance, including Aurora (cluster ARN) deployments.
+    param($Instance, [object[]]$BGDeployments)
+    $role = Get-Instance-BG-Role -InstanceIdentifier $Instance.DBInstanceIdentifier -BGDeployments $BGDeployments
+    if ($role) { return $role }
+    $cid = [string]$Instance.DBClusterIdentifier
+    if (-not $cid) { return $null }
+    foreach ($bg in @($BGDeployments | Where-Object { $_ })) {
+        $s = Get-RdsArnInfo -Arn ([string]$bg.Source)
+        $t = Get-RdsArnInfo -Arn ([string]$bg.Target)
+        if ($s.Type -eq 'cluster' -and $s.Id -eq $cid) { return "Blue (Source cluster)" }
+        if ($t.Type -eq 'cluster' -and $t.Id -eq $cid) { return "Green (Target cluster)" }
+    }
+    return $null
+}
+
+function Select-RdsInstanceList {
+    <#
+    .DESCRIPTION
+    DB instance(s) from the list, Blue/Green members in green. Enter = the highlighted one, SPACE / Ctrl+A =
+    several (type to filter, F5 re-reads, F1 restart). -Single = one instance only (no ticking).
+    Returns the instance objects, nothing on cancel.
+    #>
+    param([string]$Title = 'Select DB instance(s) (F5 = refresh)', [switch]$Single)
+    $force = $false
+    while ($true) {
+        $instances = @(Get-CachedRDSInstances -Force:$force | Where-Object { $_ })
+        $force = $false
+        if ($instances.Count -eq 0) {
+            Write-Host "No instances found." -ForegroundColor Yellow
+            Read-Host "Press Enter to menu..."
+            return
+        }
+        $bgs = Get-BlueGreenDeployments
+        $options = @(foreach ($inst in $instances) {
+            $label = "$($inst.DBInstanceIdentifier) ($($inst.Engine)) [$($inst.DBInstanceStatus)]"
+            $role = Get-InstOpsBGRoleLabel -Instance $inst -BGDeployments $bgs
+            if ($role) { [PSCustomObject]@{ Label = "$label [$role]"; Color = 'Green' } } else { [PSCustomObject]@{ Label = $label; Color = 'Gray' } }
+        })
+        $raw = if ($Single) { Show-Menu -Title $Title -Options $options -EnableFilter } else { Show-Menu -Title $Title -Options $options -EnableFilter -MultiSelect }
+        $r = Resolve-MenuResult -Result $raw -Count $options.Count -MultiSelect:(-not $Single)
+        if ($r.Action -eq 'Refresh') { $force = $true; continue }
+        if ($r.Action -ne 'Selected') { return }   # Cancel / ESC / F1 (restart flag already set)
+        foreach ($i in @($r.Indices)) { $instances[$i] }
+        return
+    }
+}
+
 # --- REPORT EXPORT (CSV / HTML / JSON) ---
 # Export-Report is called by every report. Helpers below are pure (no prompts) so they can be tested.
 

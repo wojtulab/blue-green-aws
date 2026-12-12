@@ -352,3 +352,114 @@
 
     Read-Host "Press Enter to menu..." | Out-Null
 }
+
+function Invoke-BGSwDeleteBatch {
+    <#
+    .DESCRIPTION
+    'Delete Blue/Green Deployment' with more than one deployment ticked: fresh roles for each, ONE action for all
+    (resource only / old Blue / green), deployments the action does not fit are left alone and listed, ONE final
+    snapshot choice, a summary and ONE typed confirmation ("DELETE <n>"), then the single-delete functions with
+    -Confirmed. Kept from the single delete: the production is never a target and every delete re-checks the
+    deployment right before it runs. An old Blue inside the protection window is left out (delete it alone, typed name).
+    #>
+    param([Parameter(Mandatory = $true)][object[]]$Deployments)
+    Show-Header
+    Write-Host "Reading $($Deployments.Count) deployment(s)..." -ForegroundColor Cyan
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $skipped = [System.Collections.Generic.List[string]]::new()
+    foreach ($p in $Deployments) {
+        $id = [string]$p.BlueGreenDeploymentIdentifier
+        $name = if ($p.BlueGreenDeploymentName) { [string]$p.BlueGreenDeploymentName } else { $id }
+        $f = Get-BGSwDeploymentFresh -Identifier $id -Attempts 2 -DelaySeconds 3
+        if (-not $f.Ok) { $skipped.Add("$name - could not be read ($($f.Kind))"); continue }
+        if ($null -eq $f.Deployment) { $skipped.Add("$name - no longer exists"); continue }
+        $roles = Get-BGSwDeploymentRoles -Deployment $f.Deployment
+        if (@('SWITCHOVER_IN_PROGRESS', 'DELETING') -contains [string]$roles.Status) { $skipped.Add("$name - $($roles.Status), nothing can be deleted now"); continue }
+        $rows.Add([PSCustomObject]@{ Id = $id; Name = $name; Bg = $f.Deployment; Roles = $roles; Target = $null; Type = $null })
+    }
+    $acts = @(
+        [PSCustomObject]@{ Label = 'Delete the Blue/Green deployment resources only (all databases stay)'; Action = 'resource' },
+        [PSCustomObject]@{ Label = 'Delete the OLD BLUE + the deployment resource (switched-over deployments; final snapshot by default)'; Action = 'oldblue' },
+        [PSCustomObject]@{ Label = 'Delete the GREEN together with the deployment (not switched over; AWS --delete-target, no final snapshot)'; Action = 'green' },
+        [PSCustomObject]@{ Label = 'Cancel'; Action = 'cancel' })
+    $action = 'cancel'
+    if ($rows.Count -gt 0) {
+        $r = Resolve-MenuResult -Result (Show-Menu -Title "DELETE $($rows.Count) Blue/Green deployment(s) - one action for all" -Options $acts) -Count $acts.Count -ExcludeLast 1
+        if ($r.Action -ne 'Selected') { return }
+        $action = $acts[$r.Index].Action
+    }
+
+    $todo = [System.Collections.Generic.List[object]]::new()
+    foreach ($x in $rows) {
+        $ro = $x.Roles
+        $other = $ro.Other
+        $certain = $ro.RolesCertain -and $other.Id -and $other.Id -ine $ro.Production.Id
+        if ($action -eq 'oldblue') {
+            if (-not ($certain -and $ro.SwitchedOver)) { $skipped.Add("$($x.Name) - not switched over ($($ro.Status))"); continue }
+            $d = $null
+            try { $d = Get-BGSwResourceDetails -Id $other.Id -Type $other.Type } catch { $skipped.Add("$($x.Name) - old Blue '$($other.Id)' could not be read ($(Get-AwsErrorKind $_))"); continue }
+            if (-not $d) { $skipped.Add("$($x.Name) - old Blue '$($other.Id)' is already gone: use 'resource only'"); continue }
+            $w = Get-BGSwProtectionWindow -Arn $d.Arn
+            if ($w.Protected) { $skipped.Add("$($x.Name) - old Blue '$($other.Id)' is inside the $($w.Hours) h protection window ($($w.Text)): delete it alone"); continue }
+            if ($d.IsReadReplica) { $skipped.Add("$($x.Name) - old Blue '$($other.Id)' is a read replica (no final snapshot possible): delete it alone"); continue }
+            if ($d.DeletionProtection -and $d.Status -eq 'stopped') { $skipped.Add("$($x.Name) - old Blue '$($other.Id)' is stopped with deletion protection ON: start it first"); continue }
+            $x.Target = [string]$other.Id
+            $x.Type = [string]$other.Type
+        } elseif ($action -eq 'green') {
+            if (-not ($certain -and -not $ro.SwitchedOver)) { $skipped.Add("$($x.Name) - switched over or roles unconfirmed ($($ro.Status))"); continue }
+            $x.Target = [string]$other.Id
+        }
+        $todo.Add($x)
+    }
+
+    $snap = ''
+    if ($action -eq 'oldblue' -and $todo.Count -gt 0) {
+        Write-Host ""
+        $resp = "$(Read-Host "Final snapshot of each old Blue: Enter = KEEP, SKIP = delete WITHOUT, anything else = cancel")".Trim()
+        if ($resp -eq '') { $snap = 'keep' } elseif ($resp -ceq 'SKIP') { $snap = 'skip' } else { Write-Host "Cancelled - nothing deleted." -ForegroundColor Yellow; Read-Host "Press Enter to menu..." | Out-Null; return }
+        $nCl = @($todo | Where-Object { $_.Type -eq 'cluster' }).Count
+        $nInst = $todo.Count - $nCl
+        # DBA-16: an Aurora cluster delete takes a pre-delete cluster snapshot even without a final one
+        $quotaOk = if ($snap -eq 'keep') { Confirm-SnapshotQuota -InstanceSlots $nInst -ClusterSlots (2 * $nCl) } elseif ($nCl -gt 0) { Confirm-SnapshotQuota -ClusterSlots $nCl } else { $true }
+        if (-not $quotaOk) { Write-Host "Cancelled (manual snapshot quota) - nothing deleted." -ForegroundColor Yellow; Read-Host "Press Enter to menu..." | Out-Null; return }
+    }
+
+    Show-Header
+    Write-Host "DELETE BLUE/GREEN DEPLOYMENTS - $(@($acts | Where-Object { $_.Action -eq $action })[0].Label)" -ForegroundColor Magenta
+    Write-Host "------------------------------------------------------------"
+    foreach ($x in $todo) {
+        $what = if ($x.Target) { "delete $($x.Target)" } else { 'deployment resource only' }
+        Write-Host ("  {0,-40} [{1}]  production {2} stays | {3}" -f $x.Name, $x.Roles.Status, $x.Roles.Production.Id, $what) -ForegroundColor Yellow
+    }
+    if ($snap) { Write-Host "  Final snapshot: $(if ($snap -eq 'keep') { 'YES, one per old Blue' } else { 'NO' })" -ForegroundColor $(if ($snap -eq 'keep') { 'Cyan' } else { 'Red' }) }
+    if ($skipped.Count -gt 0) {
+        Write-Host ""
+        Write-Host "Left alone:" -ForegroundColor DarkYellow
+        foreach ($s in $skipped) { Write-Host "  $s" -ForegroundColor DarkYellow }
+    }
+    Write-Host "------------------------------------------------------------"
+    if ($todo.Count -eq 0) {
+        Write-Host "Nothing to delete." -ForegroundColor Yellow
+        Read-Host "Press Enter to menu..." | Out-Null
+        return
+    }
+    $targets = @($todo | ForEach-Object { if ($_.Target) { $_.Target } else { $_.Name } })
+    if (-not (Confirm-CriticalAction -Action 'DELETE' -Resources $targets -RequireResourceName)) {
+        Read-Host "Press Enter to menu..." | Out-Null
+        return
+    }
+    $done = 0
+    foreach ($x in $todo) {
+        Write-Host ""
+        Write-Host "--- $($x.Name) ---" -ForegroundColor Cyan
+        $ok = switch ($action) {
+            'resource' { Invoke-BGSwDeleteResourceOnly -Deployment $x.Bg -Roles $x.Roles -Confirmed }
+            'oldblue' { Invoke-BGSwDeleteOldBlue -BGDeploymentId $x.Id -Roles $x.Roles -FinalSnapshot $snap -Confirmed }
+            'green' { Invoke-BGSwDeleteGreen -Deployment $x.Bg -Roles $x.Roles -Confirmed }
+        }
+        if (@($ok)[-1] -eq $true) { $done++ }
+    }
+    Write-Host ""
+    Write-Host "Delete started for $done of $($todo.Count)." -ForegroundColor $(if ($done -eq $todo.Count) { 'Green' } else { 'Yellow' })
+    Read-Host "Press Enter to menu..." | Out-Null
+}

@@ -370,7 +370,8 @@ function Invoke-BGSwDeleteOldBlue {
     Blue with ONE delete call that takes the final snapshot itself. Returns $true when the delete of the
     old Blue was initiated.
     #>
-    param([Parameter(Mandatory = $true)][string]$BGDeploymentId, [Parameter(Mandatory = $true)]$Roles)
+    # -Confirmed / -FinalSnapshot keep|skip (batch delete): no questions; inside the protection window = refused.
+    param([Parameter(Mandatory = $true)][string]$BGDeploymentId, [Parameter(Mandatory = $true)]$Roles, [ValidateSet('', 'keep', 'skip')][string]$FinalSnapshot = '', [switch]$Confirmed)
     $old = $Roles.Other
     $prod = $Roles.Production
     if (-not $Roles.SwitchedOver -or -not $Roles.RolesCertain -or [string]::IsNullOrWhiteSpace($old.Id) -or $old.Id -ieq $prod.Id) {
@@ -439,18 +440,19 @@ function Invoke-BGSwDeleteOldBlue {
     }
 
     $window = Get-BGSwProtectionWindow -Arn $d.Arn
+    if ($Confirmed -and $window.Protected) { Write-Host "  REFUSED: '$($old.Id)' is inside the $($window.Hours) h protection window - delete it on its own. Nothing deleted." -ForegroundColor Red; return $false }
     if (-not (Confirm-BGSwProtectionWindow -Id $old.Id -Window $window)) {
         Write-Host "  Cancelled - nothing deleted." -ForegroundColor Yellow
         return $false
     }
 
-    $choice = Read-BGSwFinalSnapshotChoice -Id $old.Id -Type $old.Type -Details $d
+    $choice = if ($FinalSnapshot) { [PSCustomObject]@{ Proceed = -not ($FinalSnapshot -eq 'keep' -and $d.IsReadReplica); SnapshotId = $(if ($FinalSnapshot -eq 'keep') { New-BGSwFinalSnapshotId -Id $old.Id }) } } else { Read-BGSwFinalSnapshotChoice -Id $old.Id -Type $old.Type -Details $d }
     if (-not $choice.Proceed) {
         Write-Host "  Cancelled - nothing deleted." -ForegroundColor Yellow
         return $false
     }
     Show-RdsPlannedCommand -Arguments (Get-RdsDeleteArguments -Kind ([string]$old.Type) -Id $old.Id -FinalSnapshotId $choice.SnapshotId) -Label 'Delete command (old Blue)'
-    if (-not (Confirm-CriticalAction -Action 'DELETE' -Resources @($old.Id) -RequireResourceName)) {
+    if (-not $Confirmed -and -not (Confirm-CriticalAction -Action 'DELETE' -Resources @($old.Id) -RequireResourceName)) {
         Write-Host "  Cancelled - nothing deleted." -ForegroundColor Yellow
         return $false
     }
@@ -476,7 +478,7 @@ function Invoke-BGSwDeleteGreen {
     member, the production (Blue) is not touched. No final snapshot exists on this path; the green is a
     copy of production kept in sync by replication. Returns $true when the delete was initiated.
     #>
-    param([Parameter(Mandatory = $true)]$Deployment, [Parameter(Mandatory = $true)]$Roles)
+    param([Parameter(Mandatory = $true)]$Deployment, [Parameter(Mandatory = $true)]$Roles, [switch]$Confirmed)
     $green = $Roles.Other
     $bgId = [string]$Deployment.BlueGreenDeploymentIdentifier
     if ($Roles.SwitchedOver -or -not $Roles.RolesCertain -or [string]::IsNullOrWhiteSpace($green.Id) -or $green.Id -ieq $Roles.Production.Id) {
@@ -508,7 +510,7 @@ function Invoke-BGSwDeleteGreen {
     try { $d = Get-BGSwResourceDetails -Id $green.Id -Type $green.Type } catch {
         Write-Host "  (Could not read the green's deletion protection setting: $(Get-AwsErrorKind $_))" -ForegroundColor DarkGray
     }
-    if (-not (Confirm-CriticalAction -Action 'DELETE' -Resources @($green.Id) -RequireResourceName)) {
+    if (-not $Confirmed -and -not (Confirm-CriticalAction -Action 'DELETE' -Resources @($green.Id) -RequireResourceName)) {
         Write-Host "  Cancelled - nothing deleted." -ForegroundColor Yellow
         return $false
     }
@@ -539,7 +541,7 @@ function Invoke-BGSwDeleteGreen {
 }
 
 function Invoke-BGSwDeleteResourceOnly {
-    param([Parameter(Mandatory = $true)]$Deployment, [Parameter(Mandatory = $true)]$Roles)
+    param([Parameter(Mandatory = $true)]$Deployment, [Parameter(Mandatory = $true)]$Roles, [switch]$Confirmed)
     $bgId = [string]$Deployment.BlueGreenDeploymentIdentifier
     Write-Host ""
     Write-Host "  Deleting the Blue/Green deployment resource does not delete any database." -ForegroundColor White
@@ -550,7 +552,7 @@ function Invoke-BGSwDeleteResourceOnly {
         Write-Host "  The GREEN '$($Roles.Other.Id)' keeps running (and costing) as a standalone database - delete it later." -ForegroundColor Yellow
     }
     $confirmName = if ($Deployment.BlueGreenDeploymentName) { [string]$Deployment.BlueGreenDeploymentName } else { $bgId }
-    if (-not (Confirm-CriticalAction -Action 'DELETE' -Resources @($confirmName))) {
+    if (-not $Confirmed -and -not (Confirm-CriticalAction -Action 'DELETE' -Resources @($confirmName))) {
         Write-Host "  Cancelled - nothing deleted." -ForegroundColor Yellow
         return $false
     }
@@ -584,9 +586,10 @@ function Get-BGSwDeleteOptions {
 
 function Remove-BGDeployment-Interactive {
     if (-not (Assert-WritableProfile 'Delete Blue/Green deployment')) { Read-Host "Press Enter to menu..." | Out-Null; return }
-    $picked = Select-BGSwDeployment -Title "Select Blue/Green Deployment to DELETE"
-    if (-not $picked) { return }
-    $picked = @($picked)[0]
+    $picked = @(Select-BGSwDeployment -Title "Select Blue/Green Deployment(s) to DELETE (SPACE = several, Ctrl+A = all shown)" -MultiSelect)
+    if ($picked.Count -eq 0) { return }
+    if ($picked.Count -gt 1) { Invoke-BGSwDeleteBatch -Deployments $picked; return }
+    $picked = $picked[0]
     $bgId = [string]$picked.BlueGreenDeploymentIdentifier
 
     $choice = $null

@@ -432,14 +432,21 @@ function Register-InstOpsUpgradeTracking {
 }
 
 function Upgrade-Database-Interactive {
-    if (!$global:SelectedInstance) {
-        Write-Host "No active instance selected. Please select an instance first." -ForegroundColor Yellow
-        Read-Host "Press Enter to menu..."
+    # Without -InstanceId: instance(s) from the list, then the wizard for each in turn ('q' between them stops).
+    param([string]$InstanceId)
+    if (-not (Assert-WritableProfile 'Engine upgrade')) { Read-Host "Press Enter to menu..."; return }
+    if (-not $InstanceId) {
+        $picked = @(Select-RdsInstanceList -Title 'Upgrade Database Engine - DB instance(s): Enter = this one, SPACE = several (F5 = refresh)')
+        for ($n = 0; $n -lt $picked.Count; $n++) {
+            if ($global:RestartSessionSelection) { return }
+            $id = [string]$picked[$n].DBInstanceIdentifier
+            if ($n -gt 0 -and "$(Read-Host "Next instance: '$id' ($($n + 1)/$($picked.Count)). [Enter] continue, q = stop")".Trim() -ieq 'q') { return }
+            Upgrade-Database-Interactive -InstanceId $id
+        }
         return
     }
-    if (-not (Assert-WritableProfile 'Engine upgrade')) { Read-Host "Press Enter to menu..."; return }
 
-    $selId = [string]$global:SelectedInstance.DBInstanceIdentifier
+    $selId = $InstanceId
     Show-Header
     Write-Host "Reading the current state of '$selId'..." -ForegroundColor DarkGray
     $instance = Get-CurrentInstanceObject -InstanceId $selId -Force
@@ -448,8 +455,6 @@ function Upgrade-Database-Interactive {
         Read-Host "Press Enter to menu..."
         return
     }
-    $global:SelectedInstance = $instance
-
     $role = Get-InstOpsRole -Instance $instance
     $engine = [string]$instance.Engine
     $curVer = [string]$instance.EngineVersion
@@ -512,7 +517,7 @@ function Upgrade-Database-Interactive {
                 return
             }
             $refreshed = Get-CurrentInstanceObject -InstanceId $selId -Force
-            if ($refreshed) { $instance = $refreshed; $global:SelectedInstance = $refreshed; $curVer = [string]$instance.EngineVersion }
+            if ($refreshed) { $instance = $refreshed; $curVer = [string]$instance.EngineVersion }
             if ($role.IsClusterMember) {
                 try {
                     $cd2 = Invoke-AwsJson -Arguments @("rds", "describe-db-clusters", "--db-cluster-identifier", $role.ClusterId, "--profile", $global:AWSProfile)
@@ -648,18 +653,20 @@ function Upgrade-Database-Interactive {
         Write-Host "WARNING: the instance status is '$($instance.DBInstanceStatus)' - AWS only accepts modifications when it is 'available'." -ForegroundColor Yellow
     }
 
-    # --- Monitoring tag (M) ---
-    Write-Host "------------------------------------------"
-    Write-InstOpsMonitoringTag -Instance $instance
-    Write-Host "REMINDER: Disable monitoring before proceeding!" -ForegroundColor Red -BackgroundColor Yellow
-    Write-Host "------------------------------------------"
-    while ($true) {
-        $preKey = Read-Host "[M] Toggle SSG-MONITORING | [Enter] Continue with upgrade"
-        if ($preKey -ne "M" -and $preKey -ne "m") { break }
-        Invoke-MonitoringTagToggle -InstanceId $instance.DBInstanceIdentifier -InstanceArn $instance.DBInstanceArn -TagList $instance.TagList | Out-Null
-        $refreshed = Get-CurrentInstanceObject -InstanceId $selId -Force
-        if ($refreshed) { $instance = $refreshed; $global:SelectedInstance = $refreshed }
+    # --- Monitoring tag (M): only for an instance that has the SSG-MONITORING tag ---
+    if (@(@($instance.TagList) | Where-Object { $_ -and $_.Key -eq 'SSG-MONITORING' -and $_.Value }).Count -gt 0) {
+        Write-Host "------------------------------------------"
         Write-InstOpsMonitoringTag -Instance $instance
+        Write-Host "REMINDER: Disable monitoring before proceeding!" -ForegroundColor Red -BackgroundColor Yellow
+        Write-Host "------------------------------------------"
+        while ($true) {
+            $preKey = Read-Host "[M] Toggle SSG-MONITORING | [Enter] Continue with upgrade"
+            if ($preKey -ne "M" -and $preKey -ne "m") { break }
+            Invoke-MonitoringTagToggle -InstanceId $instance.DBInstanceIdentifier -InstanceArn $instance.DBInstanceArn -TagList $instance.TagList | Out-Null
+            $refreshed = Get-CurrentInstanceObject -InstanceId $selId -Force
+            if ($refreshed) { $instance = $refreshed }
+            Write-InstOpsMonitoringTag -Instance $instance
+        }
     }
 
     # --- Pre-upgrade snapshot ---

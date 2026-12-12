@@ -231,60 +231,6 @@ function Wait-InstOpsSnapshotsAvailable {
     }
 }
 
-function Get-InstOpsBGRoleLabel {
-    # Blue/Green role of an instance, including Aurora (cluster ARN) deployments.
-    param($Instance, [object[]]$BGDeployments)
-    $role = Get-Instance-BG-Role -InstanceIdentifier $Instance.DBInstanceIdentifier -BGDeployments $BGDeployments
-    if ($role) { return $role }
-    $cid = [string]$Instance.DBClusterIdentifier
-    if (-not $cid) { return $null }
-    foreach ($bg in @($BGDeployments | Where-Object { $_ })) {
-        $s = Get-RdsArnInfo -Arn ([string]$bg.Source)
-        $t = Get-RdsArnInfo -Arn ([string]$bg.Target)
-        if ($s.Type -eq 'cluster' -and $s.Id -eq $cid) { return "Blue (Source cluster)" }
-        if ($t.Type -eq 'cluster' -and $t.Id -eq $cid) { return "Green (Target cluster)" }
-    }
-    return $null
-}
-
-function Select-ActiveInstance {
-    # F5 re-reads the instance list, F1 goes back to profile selection; neither ever selects an instance.
-    $force = $false
-    while ($true) {
-        $instances = @(Get-CachedRDSInstances -Force:$force | Where-Object { $_ })
-        $force = $false
-        if ($instances.Count -eq 0) {
-            Write-Host "No instances found." -ForegroundColor Yellow
-            Read-Host "Press Enter to menu..."
-            return
-        }
-
-        # Fetch BGs to identify roles
-        $bgs = Get-BlueGreenDeployments
-
-        $options = @()
-        foreach ($inst in $instances) {
-            $role = Get-InstOpsBGRoleLabel -Instance $inst -BGDeployments $bgs
-            $label = "$($inst.DBInstanceIdentifier) ($($inst.Engine)) [$($inst.DBInstanceStatus)]"
-            if ($role) {
-                $label += " [$role]"
-                $options += [PSCustomObject]@{ Label = $label; Color = "Green" }
-            } else {
-                $options += [PSCustomObject]@{ Label = $label; Color = "Gray" }
-            }
-        }
-        $options += "Cancel"
-
-        $r = Resolve-MenuResult -Result (Show-Menu -Title "Select Active Instance (F5 = refresh)" -Options $options -EnableFilter) -Count $options.Count -ExcludeLast 1
-        if ($r.Action -eq 'Refresh') { $force = $true; continue }
-        if ($r.Action -ne 'Selected') { return }   # Cancel / ESC / F1 (restart flag already set)
-
-        $global:SelectedInstance = $instances[$r.Index]
-        Write-Log "Instance Selected: $($global:SelectedInstance.DBInstanceIdentifier)" -ForegroundColor Green
-        Start-Sleep -Seconds 1
-        return
-    }
-}
 function ConvertTo-InstOpsMaintRow {
     <#
     .DESCRIPTION

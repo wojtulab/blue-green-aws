@@ -1,4 +1,4 @@
-# AWS RDS Blue/Green Deployment Manager
+﻿# AWS RDS Blue/Green Deployment Manager
 
 Interactive PowerShell tool for managing AWS RDS instances, Blue/Green deployments, snapshots, and maintenance — built for DBA workflows with IAM Identity Center (SSO) authentication.
 
@@ -12,7 +12,6 @@ Interactive PowerShell tool for managing AWS RDS instances, Blue/Green deploymen
 
 | Feature | Description |
 |---------|-------------|
-| **Select Active Instance** | Choose an instance to work with (live search filter) |
 | **Start / Stop / Delete Instance(s)** | Multi-select batch operations with safety confirmations |
 | **Monitor Instance State** | Real-time dashboard with live name filtering and PgUp/PgDn pagination |
 
@@ -22,11 +21,11 @@ Interactive PowerShell tool for managing AWS RDS instances, Blue/Green deploymen
 |---------|-------------|
 | **Create Blue/Green Deployment** | Interactive wizard (change number, engine version, parameter group selection); optimized pre-load (engine versions ~3-5s, parameter groups load in background) |
 | **BG Deployment (multi OS patching only)** | Change number, Space-select several instances, summary, Enter: one plain deployment per source (same version, parameter group, class, storage; no tags) so AWS builds green on the current OS. Instances with Read Replicas are deselected (use the wizard) |
-| **Monitor Deployment Status** | Full dashboard: status, tasks checklist, replica lag, engine versions, elapsed time |
+| **Monitor Deployment Status** | One deployment: full dashboard (status, tasks checklist, replica lag, engine versions, elapsed time). Several (SPACE / Ctrl+A): one table refreshed every 15 s (status, tasks, production -> other side) |
 | **Execute Switchover** | Promote Green to production with safety checks |
-| **Delete Blue/Green Deployment** | Pre-deletion replica lag check, auto-disable deletion protection |
-| **Upgrade Database Engine** | Guided version upgrade workflow |
-| **Change Instance Type** | Pick an instance, then its new class from a filtered list of the classes AWS offers for its engine version, license, storage type and Multi-AZ; apply now or in the maintenance window |
+| **Delete Blue/Green Deployment** | Pre-deletion replica lag check, auto-disable deletion protection. Several deployments: one action for all (resource only / old Blue / green), one final snapshot answer, one typed `DELETE <n>`; an old Blue inside the protection window is left out |
+| **Upgrade Database Engine** | Pick one or more instances; the guided upgrade wizard runs for each in turn (`q` between them stops) |
+| **Change Instance Type** | Pick one or more instances, then the new class from a filtered list of the classes AWS offers for the engine version, license, storage type and Multi-AZ of every one of them; apply now or in the maintenance window |
 | **Update OS** | Batch system-update application with safeguards |
 | **Notifications & Tracker** | Desktop Toast & sound alert on `AVAILABLE`/`FAILED`; isolated tracking of user deployments with auto-retention |
 
@@ -34,8 +33,7 @@ Interactive PowerShell tool for managing AWS RDS instances, Blue/Green deploymen
 
 | Feature | Description |
 |---------|-------------|
-| **Create Snapshot** | Single instance with custom naming |
-| **Create Multiple Snapshots** | Multi-select, parallel execution (PS7+), quota pre-check (100 limit) |
+| **Create Snapshot(s)** | One instance: custom name allowed. Several: parallel execution (PS7+). Quota pre-check (100 limit) |
 | **Delete Snapshots** | Search, multi-select, bulk deletion |
 | **Active Snapshots Progress** | Real-time progress monitor for in-flight snapshots |
 
@@ -60,7 +58,7 @@ All reports support **CSV/HTML export**.
 
 ### EC2 Management
 
-Basic EC2 instance operations: select, start, stop, create/remove snapshots, and reports.
+Basic EC2 instance operations: start, stop and create snapshots (one or more instances: Enter = the highlighted one, SPACE / Ctrl+A = several), remove snapshots, and reports.
 
 ### AWS Sessions
 

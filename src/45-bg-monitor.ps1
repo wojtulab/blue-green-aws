@@ -355,9 +355,10 @@ function Get-BGSwEngineText {
 }
 
 function Monitor-BGStatus-Interactive {
-    $picked = Select-BGSwDeployment -Title "Select Deployment to Monitor"
-    if (-not $picked) { return }
-    $picked = @($picked)[0]
+    $picked = @(Select-BGSwDeployment -Title "Select Deployment(s) to Monitor (SPACE = several, Ctrl+A = all shown)" -MultiSelect)
+    if ($picked.Count -eq 0) { return }
+    if ($picked.Count -gt 1) { Show-BGSwMultiMonitor -Ids @($picked | ForEach-Object { [string]$_.BlueGreenDeploymentIdentifier }); return }
+    $picked = $picked[0]
 
     $bgId = [string]$picked.BlueGreenDeploymentIdentifier
     $bgName = [string]$picked.BlueGreenDeploymentName
@@ -558,5 +559,47 @@ function Monitor-BGStatus-Interactive {
     } finally {
         Exit-BGSwCtrlCAsInput $prevCtrlC
         try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
+    }
+}
+
+function Show-BGSwMultiMonitor {
+    <#
+    .DESCRIPTION
+    'Monitor Deployment Status' with more than one deployment ticked: one table from ONE describe-blue-green-deployments
+    call every 15 s (name, status, tasks done/total, production -> the other side). ESC / Enter = back, F5 = now.
+    The full dashboard (replica lag, engine versions, M) stays the single-deployment view.
+    #>
+    param([Parameter(Mandatory = $true)][string[]]$Ids)
+    $prevCtrlC = Enter-BGSwCtrlCAsInput
+    try {
+        while ($true) {
+            $err = $null
+            $all = @()
+            try { $all = @(Get-BlueGreenDeployments -Force -ThrowOnError | Where-Object { $_ }) } catch { $err = "$(Get-AwsErrorKind $_): $($_.Exception.Message)" }
+            Show-Header
+            Write-Host "BLUE/GREEN DEPLOYMENTS: $($Ids.Count) selected  $(Get-Date -Format 'HH:mm:ss')  (refresh 15 s | F5 = now | ESC/Enter = back)" -ForegroundColor Cyan
+            Write-Host ("  {0,-44} {1,-24} {2,-6} {3}" -f 'Name', 'Status', 'Tasks', 'Production -> other') -ForegroundColor White
+            if ($err) {
+                Write-Host "  Could not read the deployments ($err) - next try in 15 s." -ForegroundColor Red
+            } else {
+                $counts = [ordered]@{}
+                foreach ($id in $Ids) {
+                    $bg = @($all | Where-Object { [string]$_.BlueGreenDeploymentIdentifier -eq $id })[0]
+                    $st = if ($bg) { [string]$bg.Status } else { 'GONE' }
+                    $counts[$st] = 1 + [int]$counts[$st]
+                    if (-not $bg) { Write-Host ("  {0,-44} {1}" -f $id, 'GONE (deleted)') -ForegroundColor DarkGray; continue }
+                    $tasks = @(@($bg.Tasks) | Where-Object { $null -ne $_ })
+                    $done = @($tasks | Where-Object { [string]$_.Status -eq 'COMPLETED' }).Count
+                    $roles = Get-BGSwDeploymentRoles -Deployment $bg
+                    Write-Host ("  {0,-44} {1,-24} {2,-6} {3} -> {4}" -f $bg.BlueGreenDeploymentName, $st, "$done/$($tasks.Count)", $roles.Production.Id, $roles.Other.Id) -ForegroundColor (Get-BGSwStatusColor $st)
+                }
+                Write-Host ""
+                Write-Host ("  " + (@($counts.Keys | ForEach-Object { "$_ $($counts[$_])" }) -join ' | ')) -ForegroundColor Gray
+            }
+            $key = Wait-BGSwInterval -Seconds 15 -StopKeys @('Escape', 'Enter', 'F5')
+            if ($key -eq 'Escape' -or $key -eq 'Enter') { break }
+        }
+    } finally {
+        Exit-BGSwCtrlCAsInput $prevCtrlC
     }
 }

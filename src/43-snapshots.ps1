@@ -529,92 +529,6 @@ function Show-RdsSnapCreateSummary {
 
 # --- CREATE: interactive ---
 
-function New-RDSSnapshot-Interactive {
-    if (!$global:SelectedInstance) {
-        Write-Log "No active instance selected. Please select an instance first." -ForegroundColor Yellow
-        Read-Host "Press Enter to menu..."
-        return
-    }
-    if (-not (Assert-WritableProfile 'Create snapshot')) { Read-Host 'Press Enter to menu...'; return }
-
-    $selectedID = [string]$global:SelectedInstance.DBInstanceIdentifier
-    # $global:SelectedInstance is a copy taken at selection time - use fresh data
-    $inst = Get-CurrentInstanceObject -InstanceId $selectedID -Force
-    if (-not $inst) {
-        Write-Host "Instance '$selectedID' was not found in the current profile/region (deleted, or the instance list could not be read)." -ForegroundColor Red
-        Read-Host "Press Enter to menu..."
-        return
-    }
-    $target = Resolve-SnapshotTarget -Instance $inst
-    if ($inst.DBInstanceStatus -and $inst.DBInstanceStatus -ne 'available') {
-        Write-Host "WARNING: instance status is '$($inst.DBInstanceStatus)' - AWS may reject the snapshot." -ForegroundColor Yellow
-    }
-
-    $quotaOk = if ($target.IsAurora) { Confirm-SnapshotQuota -ClusterSlots 1 } else { Confirm-SnapshotQuota -InstanceSlots 1 }
-    if (-not $quotaOk) { return }
-
-    Write-Host "Creating snapshot for active instance: $selectedID" -ForegroundColor Green
-    Write-Host "(Target: $($target.Label))" -ForegroundColor DarkGray
-
-    $usrSuffix = Read-RdsSnapSuffix -Prompt "Do you want to add a ticket number/suffix to the snapshot name? (Leave blank for default)"
-    $defaultSnapName = New-RdsSnapName -Parts @("$selectedID-pre-bg-$(Get-TimeStamp)", $usrSuffix)
-
-    Write-Host "`nDefault Snapshot Name: $defaultSnapName" -ForegroundColor Gray
-    $snapName = Read-RdsSnapName -Default $defaultSnapName -Prompt "Enter snapshot name"
-    if (-not $snapName) { Write-Host "Cancelled." -ForegroundColor Yellow; return }
-
-    $task = [PSCustomObject]@{
-        Identifier        = $selectedID
-        TargetId          = [string]$target.TargetId
-        ClusterIdentifier = $(if ($target.IsAurora) { [string]$target.TargetId } else { $null })
-        IsAurora          = [bool]$target.IsAurora
-        SnapName          = $snapName
-    }
-
-    $attempt = 0
-    while ($true) {
-        $attempt++
-        Write-Log "`nCreating snapshot '$($task.SnapName)'..." -ForegroundColor Green
-        $res = Invoke-RdsSnapCreateTask -Task $task
-        if ($res.Status -eq 'DRY-RUN') {
-            Write-Host "DRY-RUN: the command was printed and audited, no snapshot was created." -ForegroundColor Magenta
-            Read-Host "Press Enter to menu..."
-            return
-        }
-        if ($res.Status -eq 'OK') {
-            Write-Log "Success! Snapshot creation of '$($task.SnapName)' initiated in background." -ForegroundColor Cyan
-            $monitor = Read-Host "Do you want to monitor progress? (Y/n)"
-            if ($monitor -ne "n") { Monitor-Snapshot-Progress }
-            return
-        }
-
-        Write-Log "Failed to create snapshot: $($res.Msg)" -ForegroundColor Red
-        if ($attempt -ge 10) {
-            Write-Host "Giving up after $attempt attempts." -ForegroundColor Yellow
-            Read-Host "Press Enter to menu..."
-            return
-        }
-        if (Test-RdsSnapNameConflict -Result $res) {
-            Write-Host "The name '$($task.SnapName)' cannot be used (already exists or invalid). Enter a NEW name." -ForegroundColor Yellow
-            $newName = Read-RdsSnapName -Default (Get-RdsSnapNameVariant -Name $task.SnapName -Attempt ($attempt + 1)) -Prompt "New snapshot name"
-            if (-not $newName) {
-                Write-Host "Cancelled." -ForegroundColor Yellow
-                Read-Host "Press Enter to menu..."
-                return
-            }
-            $task.SnapName = $newName
-            continue
-        }
-        [void](Show-RdsSnapQuotaHelp -Failed @($res))
-        $retryChoice = Read-Host "An error occurred. Retry the snapshot creation? (y to retry, ENTER to return to the menu)"
-        if ($retryChoice -ne 'y') {
-            Read-Host "Press Enter to menu..."
-            return
-        }
-        Write-Host "Retrying..." -ForegroundColor Yellow
-    }
-}
-
 function New-MultipleRDSSnapshots-Interactive {
     if (-not (Assert-WritableProfile 'Create snapshots')) { Read-Host 'Press Enter to menu...'; return }
 
@@ -631,7 +545,7 @@ function New-MultipleRDSSnapshots-Interactive {
             $extra = if ($t.IsAurora) { " -> Aurora cluster $($t.TargetId)" } else { '' }
             "$($_.DBInstanceIdentifier) ($($_.Engine)) [$($_.DBInstanceStatus)]$extra"
         })
-        $r = Resolve-RdsSnapMenuResult -Result (Show-Menu -Title "Create Multiple Snapshots (SPACE to Select, F5 refresh)" -Options $options -EnableFilter -MultiSelect) -Count $options.Count -MultiSelect
+        $r = Resolve-RdsSnapMenuResult -Result (Show-Menu -Title "Create Snapshot(s) - DB instance(s): Enter = this one, SPACE = several (F5 = refresh)" -Options $options -EnableFilter -MultiSelect) -Count $options.Count -MultiSelect
         if ($r.Action -eq 'Refresh') { $instances = @(Get-CachedRDSInstances -Force | Where-Object { $_ }); continue }
         if ($r.Action -ne 'Selected') { return }
         break
@@ -670,6 +584,11 @@ function New-MultipleRDSSnapshots-Interactive {
         Write-Host "No unique targets remaining after deduplication." -ForegroundColor Yellow
         Read-Host "Press Enter to menu..."
         return
+    }
+    if ($taskList.Count -eq 1) {
+        # One snapshot: the classic <id>-pre-bg-<time> name, and the whole name can be changed
+        $taskList[0].SnapName = Read-RdsSnapName -Default (New-RdsSnapName -Parts @("$($taskList[0].TargetId)-pre-bg-$(Get-TimeStamp)", $usrSuffix)) -Prompt "Enter snapshot name"
+        if (-not $taskList[0].SnapName) { Write-Host "Cancelled." -ForegroundColor Yellow; return }
     }
 
     Write-Host "`nSnapshots to create:" -ForegroundColor Gray

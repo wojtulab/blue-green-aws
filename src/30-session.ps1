@@ -399,7 +399,6 @@ function global:Reset-SessionState {
     #>
     param([switch]$KeepRegion, [switch]$KeepAccount)
     $global:SelectedInstance = $null
-    $global:SelectedEC2 = $null
     if (-not $KeepAccount) { $global:AWSAccountId = $null }
     $global:RDSInstancesCache = $null
     $global:RDSInstancesCacheTime = $null

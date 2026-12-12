@@ -80,8 +80,6 @@ function Get-RdsMenuEntries {
     $rrActionCount = try { Get-BGReadReplicaActionCount -ProfileName $global:AWSProfile } catch { 0 }
     $rrMenuLabel = if ($rrActionCount -gt 0) { "Recreate Saved Read Replica [$rrActionCount]" } else { "Recreate Saved Read Replica" }
     return @(
-        (New-ShellMenuEntry -Label "Select Active Instance" -Command 'Select-ActiveInstance'),
-        (New-ShellMenuSeparator),
         (New-ShellMenuEntry -Label "Instance Reports" -Command 'Show-InstanceReports-Menu'),
         (New-ShellMenuEntry -Label "Other Reports" -Command 'Show-OtherReports-Menu'),
         (New-ShellMenuSeparator),
@@ -90,8 +88,7 @@ function Get-RdsMenuEntries {
         (New-ShellMenuEntry -Label "Delete Instance(s)" -Command 'Remove-RDS-Interactive'),
         (New-ShellMenuEntry -Label "Monitor Instance State" -Command 'Monitor-RDS-State'),
         (New-ShellMenuSeparator),
-        (New-ShellMenuEntry -Label "Create Snapshot" -Command 'New-RDSSnapshot-Interactive'),
-        (New-ShellMenuEntry -Label "Create Multiple Snapshots" -Command 'New-MultipleRDSSnapshots-Interactive'),
+        (New-ShellMenuEntry -Label "Create Snapshot(s)" -Command 'New-MultipleRDSSnapshots-Interactive'),
         (New-ShellMenuEntry -Label "Delete Snapshots" -Command 'Remove-RDSSnapshot-Interactive'),
         (New-ShellMenuEntry -Label "Active Snapshots Progress" -Command 'Monitor-Snapshot-Progress'),
         (New-ShellMenuEntry -Label "Snapshot Tools (copy / share / retention cleanup)" -Command 'Show-SnapshotTools-Menu'),
@@ -132,13 +129,7 @@ function Show-RDS-Menu {
 }
 
 function Get-EC2MenuEntries {
-    $ec2Name = "None"
-    if ($global:SelectedEC2) {
-        $ec2Name = Get-EC2DisplayName -Item $global:SelectedEC2 -Fallback $global:SelectedEC2.InstanceId
-        if ($global:SelectedEC2.State -and $global:SelectedEC2.State.Name) { $ec2Name += " [$($global:SelectedEC2.State.Name)]" }
-    }
     return @(
-        (New-ShellMenuEntry -Label "Select Active EC2 (Current: $ec2Name)" -Command 'Select-ActiveEC2'),
         (New-ShellMenuEntry -Label "EC2 Reports" -Command 'Show-EC2Reports'),
         (New-ShellMenuEntry -Label "Other Reports (Zones)" -Command 'Show-OtherEC2Reports'),
         (New-ShellMenuEntry -Label "Start EC2" -Command 'Start-EC2-Interactive'),

@@ -35,69 +35,10 @@ function Get-EC2DisplayName {
     return $Fallback
 }
 
-function Update-EC2SelectedInstance {
-    <#
-    .DESCRIPTION
-    Re-reads the active EC2 instance ($global:SelectedEC2) so state/volumes are current.
-    Returns $true on success; keeps the old object (and returns $false) when the call fails.
-    #>
-    if (-not $global:SelectedEC2) { return $false }
-    $id = $global:SelectedEC2.InstanceId
-    try {
-        $data = Invoke-AwsJson -Arguments @("ec2", "describe-instances", "--instance-ids", $id, "--output", "json", "--profile", $global:AWSProfile)
-        $fresh = $null
-        if ($data -and $data.Reservations) {
-            foreach ($res in @($data.Reservations)) {
-                foreach ($i in @($res.Instances)) { if ($i -and $i.InstanceId -eq $id) { $fresh = $i } }
-            }
-        }
-        if ($fresh) { $global:SelectedEC2 = $fresh; return $true }
-        Write-Log "EC2 instance $id was not found any more." -ForegroundColor Yellow
-    } catch {
-        Write-Log "Could not refresh EC2 instance $id ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Yellow
-    }
-    return $false
-}
-
 function Get-EC2InstanceStateName {
     param($Instance)
     if ($Instance -and $Instance.State -and $Instance.State.Name) { return [string]$Instance.State.Name }
     return "unknown"
-}
-
-function Select-ActiveEC2 {
-    while ($true) {
-        try {
-            $instances = @(Get-EC2Instances -ThrowOnError)
-        } catch {
-            Write-Host "Could not list EC2 instances ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
-            Read-Host "Press Enter to menu..."
-            return
-        }
-        if ($instances.Count -eq 0) {
-            Write-Host "No EC2 instances found." -ForegroundColor Yellow
-            Read-Host "Press Enter to menu..."
-            return
-        }
-
-        $options = @()
-        foreach ($inst in $instances) {
-            $name = Get-EC2DisplayName -Item $inst
-            $state = Get-EC2InstanceStateName -Instance $inst
-            $options += "$name ($($inst.InstanceId)) [$state]"
-        }
-        $options += "Cancel"
-
-        $res = Resolve-MenuResult -Result (Show-Menu -Title "Select Active EC2 Instance (F5 = refresh)" -Options $options -EnableFilter) -Count $options.Count -ExcludeLast 1
-        if ($res.Action -eq 'Refresh') { continue }
-        if ($res.Action -ne 'Selected') { return }
-
-        $global:SelectedEC2 = $instances[$res.Index]
-        $name = Get-EC2DisplayName -Item $global:SelectedEC2 -Fallback $global:SelectedEC2.InstanceId
-        Write-Log "EC2 Selected: $name ($($global:SelectedEC2.InstanceId))" -ForegroundColor Green
-        Start-Sleep -Seconds 1
-        return
-    }
 }
 
 function Show-EC2Reports {
@@ -161,89 +102,71 @@ function Show-OtherEC2Reports {
     Read-Host "Press Enter to menu..."
 }
 
-function Start-EC2-Interactive {
-    if (!$global:SelectedEC2) {
-        Write-Host "No active EC2 instance selected." -ForegroundColor Yellow
-        Read-Host "Press Enter to menu..."
+function Select-EC2Instances {
+    # EC2 instance(s) from a fresh list: Enter = the highlighted one, SPACE / Ctrl+A = several, F5 = refresh. Emits the objects.
+    param([string]$Title)
+    while ($true) {
+        try {
+            $instances = @(Get-EC2Instances -ThrowOnError)
+        } catch {
+            Write-Host "Could not list EC2 instances ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
+            Read-Host "Press Enter to menu..."
+            return
+        }
+        if ($instances.Count -eq 0) {
+            Write-Host "No EC2 instances found." -ForegroundColor Yellow
+            Read-Host "Press Enter to menu..."
+            return
+        }
+        $options = @($instances | ForEach-Object { "$(Get-EC2DisplayName -Item $_) ($($_.InstanceId)) [$(Get-EC2InstanceStateName -Instance $_)]" })
+        $res = Resolve-MenuResult -Result (Show-Menu -Title "$Title - Enter = this one, SPACE = several (F5 = refresh)" -Options $options -EnableFilter -MultiSelect) -Count $options.Count -MultiSelect
+        if ($res.Action -eq 'Refresh') { continue }
+        if ($res.Action -ne 'Selected') { return }
+        foreach ($i in @($res.Indices)) { $instances[$i] }
         return
     }
-    if (-not (Assert-WritableProfile 'Start EC2 instance')) { Read-Host 'Press Enter to menu...'; return }
+}
 
-    [void](Update-EC2SelectedInstance)
-    $id = $global:SelectedEC2.InstanceId
-    $name = Get-EC2DisplayName -Item $global:SelectedEC2 -Fallback $id
-    $state = Get-EC2InstanceStateName -Instance $global:SelectedEC2
-    if ($state -in @('running', 'pending')) {
-        Write-Host "EC2 instance $name ($id) is already $state." -ForegroundColor Yellow
-        Read-Host "Press Enter to menu..."
-        return
+function Invoke-EC2StartStop {
+    # Start / Stop EC2 for one or more instances: ONE start-instances / stop-instances call with every id.
+    # Start asks y/N; Stop needs the typed confirmation (PROD: the id, or "STOP <n>" for several).
+    param([switch]$Stop)
+    $verb = if ($Stop) { 'Stop' } else { 'Start' }
+    if (-not (Assert-WritableProfile "$verb EC2 instance")) { Read-Host 'Press Enter to menu...'; return }
+    $picked = @(Select-EC2Instances -Title "$verb EC2")
+    if ($picked.Count -eq 0) { return }
+    $already = if ($Stop) { @('stopped', 'stopping', 'terminated', 'shutting-down') } else { @('running', 'pending') }
+    $todo = @($picked | Where-Object { (Get-EC2InstanceStateName -Instance $_) -notin $already })
+    foreach ($x in @($picked | Where-Object { (Get-EC2InstanceStateName -Instance $_) -in $already })) {
+        Write-Host "EC2 instance $(Get-EC2DisplayName -Item $x -Fallback $x.InstanceId) ($($x.InstanceId)) is already $(Get-EC2InstanceStateName -Instance $x)." -ForegroundColor Yellow
     }
-
-    Show-ActionContext
-    Write-Host "  Target  : $name ($id) [$state]" -ForegroundColor White
-    $answer = Read-Host "Start this EC2 instance? (y/N)"
-    if ($answer -ne 'y') {
-        Write-Host "Cancelled." -ForegroundColor Yellow
-        Read-Host "Press Enter to menu..."
-        return
+    if ($todo.Count -eq 0) { Read-Host "Press Enter to menu..."; return }
+    $ids = @($todo | ForEach-Object { [string]$_.InstanceId })
+    if ($Stop) {
+        foreach ($x in $todo) { Write-Host "Stopping EC2 instance: $(Get-EC2DisplayName -Item $x -Fallback $x.InstanceId) ($($x.InstanceId)) [$(Get-EC2InstanceStateName -Instance $x)]" -ForegroundColor Red }
+        if (-not (Confirm-CriticalAction -Action 'STOP' -Resources $ids -CaseInsensitive)) { Read-Host "Press Enter to menu..."; return }
+    } else {
+        Show-ActionContext
+        foreach ($x in $todo) { Write-Host "  Target  : $(Get-EC2DisplayName -Item $x -Fallback $x.InstanceId) ($($x.InstanceId)) [$(Get-EC2InstanceStateName -Instance $x)]" -ForegroundColor White }
+        $answer = Read-Host "Start $(if ($ids.Count -eq 1) { 'this EC2 instance' } else { "these $($ids.Count) EC2 instances" })? (y/N)"
+        if ($answer -ne 'y') { Write-Host "Cancelled." -ForegroundColor Yellow; Read-Host "Press Enter to menu..."; return }
     }
-
-    Write-Host "Starting EC2 instance: $id" -ForegroundColor Green
     try {
-        Invoke-AWS-WithRetry -Arguments @("ec2", "start-instances", "--instance-ids", $id, "--profile", $global:AWSProfile) | Out-Null
+        Invoke-AWS-WithRetry -Arguments (@('ec2', "$($verb.ToLower())-instances", '--instance-ids') + $ids + @('--profile', $global:AWSProfile)) | Out-Null
         if ($global:DryRun) {
-            Write-Host "[DRY-RUN] Start command printed only - nothing was changed." -ForegroundColor Magenta
+            Write-Host "[DRY-RUN] $verb command printed only - nothing was changed." -ForegroundColor Magenta
         } else {
-            Write-Host "Start command issued." -ForegroundColor Cyan
-            if (Update-EC2SelectedInstance) {
-                Write-Host "Current state: $(Get-EC2InstanceStateName -Instance $global:SelectedEC2)" -ForegroundColor Gray
-            }
+            Write-Host "$verb command issued: $($ids -join ', ')" -ForegroundColor Cyan
         }
     } catch {
-        Write-Host "Failed to start instance $id ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "Failed to $($verb.ToLower()) $($ids -join ', ') ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
     }
     Read-Host "Press Enter to menu..."
 }
 
-function Stop-EC2-Interactive {
-    if (!$global:SelectedEC2) {
-        Write-Host "No active EC2 instance selected." -ForegroundColor Yellow
-        Read-Host "Press Enter to menu..."
-        return
-    }
-    if (-not (Assert-WritableProfile 'Stop EC2 instance')) { Read-Host 'Press Enter to menu...'; return }
+function Start-EC2-Interactive { Invoke-EC2StartStop }
 
-    [void](Update-EC2SelectedInstance)
-    $id = $global:SelectedEC2.InstanceId
-    $name = Get-EC2DisplayName -Item $global:SelectedEC2 -Fallback $id
-    $state = Get-EC2InstanceStateName -Instance $global:SelectedEC2
-    if ($state -in @('stopped', 'stopping', 'terminated', 'shutting-down')) {
-        Write-Host "EC2 instance $name ($id) is already $state." -ForegroundColor Yellow
-        Read-Host "Press Enter to menu..."
-        return
-    }
-
-    Write-Host "Stopping EC2 instance: $name ($id) [$state]" -ForegroundColor Red
-    if (-not (Confirm-CriticalAction -Action 'STOP' -Resources @($id) -CaseInsensitive)) {
-        Read-Host "Press Enter to menu..."
-        return
-    }
-
-    try {
-        Invoke-AWS-WithRetry -Arguments @("ec2", "stop-instances", "--instance-ids", $id, "--profile", $global:AWSProfile) | Out-Null
-        if ($global:DryRun) {
-            Write-Host "[DRY-RUN] Stop command printed only - nothing was changed." -ForegroundColor Magenta
-        } else {
-            Write-Host "Stop command issued." -ForegroundColor Cyan
-            if (Update-EC2SelectedInstance) {
-                Write-Host "Current state: $(Get-EC2InstanceStateName -Instance $global:SelectedEC2)" -ForegroundColor Gray
-            }
-        }
-    } catch {
-        Write-Host "Failed to stop ${id} ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
-    }
-    Read-Host "Press Enter to menu..."
-}
+function Stop-EC2-Interactive { Invoke-EC2StartStop -Stop }
 
 function ConvertTo-EC2AsciiJson {
     # Escapes every non-ASCII character as \uXXXX: the AWS CLI reads file:// parameters in the
@@ -275,30 +198,27 @@ function New-EC2SnapshotTagSpecJson {
 }
 
 function Create-EC2Snapshot-Interactive {
-    # Creates snapshots for all EBS volumes attached to the selected instance
-    if (!$global:SelectedEC2) {
-        Write-Host "No active EC2 instance selected." -ForegroundColor Yellow
-        Read-Host "Press Enter to menu..."
-        return
-    }
+    # Snapshots of every EBS volume of the selected instance(s), one y/N for all.
     if (-not (Assert-WritableProfile 'Create EC2 snapshot')) { Read-Host 'Press Enter to menu...'; return }
-
-    [void](Update-EC2SelectedInstance)
-    $inst = $global:SelectedEC2
-    $id = $inst.InstanceId
-    $volumes = @(@($inst.BlockDeviceMappings) | Where-Object { $_ -and $_.Ebs -and $_.Ebs.VolumeId })
-    if ($volumes.Count -eq 0) {
-        Write-Host "No EBS volumes attached to $id." -ForegroundColor Yellow
-        Read-Host "Press Enter to menu..."
-        return
-    }
+    $picked = @(Select-EC2Instances -Title 'Create EC2 snapshot (all EBS volumes)')
+    if ($picked.Count -eq 0) { return }
 
     Show-Header
-    $instName = Get-EC2DisplayName -Item $inst -Fallback $id
-    Write-Host "Create snapshots for $instName ($id)" -ForegroundColor Green
-    foreach ($map in $volumes) { Write-Host "  - $($map.Ebs.VolumeId) ($($map.DeviceName))" -ForegroundColor Gray }
+    $jobs = [System.Collections.Generic.List[object]]::new()
+    foreach ($inst in $picked) {
+        $id = [string]$inst.InstanceId
+        $instName = Get-EC2DisplayName -Item $inst -Fallback $id
+        $volumes = @(@($inst.BlockDeviceMappings) | Where-Object { $_ -and $_.Ebs -and $_.Ebs.VolumeId })
+        if ($volumes.Count -eq 0) { Write-Host "No EBS volumes attached to $instName ($id) - skipped." -ForegroundColor Yellow; continue }
+        Write-Host "Create snapshots for $instName ($id)" -ForegroundColor Green
+        foreach ($map in $volumes) {
+            Write-Host "  - $($map.Ebs.VolumeId) ($($map.DeviceName))" -ForegroundColor Gray
+            $jobs.Add([PSCustomObject]@{ Id = $id; Name = $instName; VolumeId = [string]$map.Ebs.VolumeId })
+        }
+    }
+    if ($jobs.Count -eq 0) { Read-Host "Press Enter to menu..."; return }
     Show-ActionContext
-    $answer = Read-Host "Create $($volumes.Count) snapshot(s)? (y/N)"
+    $answer = Read-Host "Create $($jobs.Count) snapshot(s)? (y/N)"
     if ($answer -ne 'y') {
         Write-Host "Cancelled." -ForegroundColor Yellow
         Read-Host "Press Enter to menu..."
@@ -306,13 +226,13 @@ function Create-EC2Snapshot-Interactive {
     }
 
     $stamp = Get-TimeStamp
-    foreach ($map in $volumes) {
-        $volId = $map.Ebs.VolumeId
-        $desc = "Snapshot of $instName ($id) volume $volId via RDS/EC2 Tool" -replace '"', "'"
+    foreach ($j in $jobs) {
+        $volId = $j.VolumeId
+        $desc = "Snapshot of $($j.Name) ($($j.Id)) volume $volId via RDS/EC2 Tool" -replace '"', "'"
         if ($desc.Length -gt 255) { $desc = $desc.Substring(0, 255) }
-        $snapName = "snap-$instName-$volId-$stamp"
+        $snapName = "snap-$($j.Name)-$volId-$stamp"
 
-        Write-Host "Volume: $volId" -ForegroundColor Cyan
+        Write-Host "Volume: $volId ($($j.Name))" -ForegroundColor Cyan
         $tagFile = Join-Path ([System.IO.Path]::GetTempPath()) ("rdsbg-ec2tags-" + [guid]::NewGuid().ToString('N') + ".json")
         try {
             [System.IO.File]::WriteAllText($tagFile, (New-EC2SnapshotTagSpecJson -Name $snapName), (New-Object System.Text.UTF8Encoding($false)))

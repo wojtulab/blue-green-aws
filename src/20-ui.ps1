@@ -226,7 +226,7 @@ function global:Show-Menu {
         if ($MultiSelect -and $capturedMaxSel -eq 1) {
             $lines += Get-AnsiString "UP/DOWN/PgUp/PgDn: Navigate | ENTER/SPACE: Select | Type to Filter | ESC: Back" -Color DarkGray
         } elseif ($MultiSelect) {
-            $lines += Get-AnsiString "UP/DOWN/PgUp/PgDn: Navigate | SPACE: Toggle | ENTER: Confirm | Type to Filter | ESC: Back" -Color DarkGray
+            $lines += Get-AnsiString "UP/DOWN/PgUp/PgDn: Navigate | SPACE: Toggle | Ctrl+A: All shown | ENTER: Confirm (none ticked = highlighted) | Type to Filter | ESC: Back" -Color DarkGray
         } elseif ($capturedEnable) {
             $lines += Get-AnsiString "UP/DOWN/PgUp/PgDn: Navigate | ENTER: Select | Type to Filter | ESC: Back" -Color DarkGray
         } else {
@@ -358,7 +358,7 @@ function global:Invoke-InteractiveViewportSelection {
         if ($FooterContent) {
             $footerLines = @(& $FooterContent -MultiSelect $MultiSelect)
         } elseif ($MultiSelect) {
-            $footerLines = @(Get-AnsiString "UP/DOWN: Navigate | SPACE: Toggle | ENTER: Confirm | Type to Filter" -Color Gray)
+            $footerLines = @(Get-AnsiString "UP/DOWN: Navigate | SPACE: Toggle | Ctrl+A: All shown | ENTER: Confirm | Type to Filter" -Color Gray)
         } else {
             $footerLines = @(Get-AnsiString "UP/DOWN: Navigate | ENTER: Select | Type to Filter | ESC: Cancel" -Color Gray)
         }
@@ -489,7 +489,8 @@ function global:Invoke-InteractiveViewportSelection {
             13 { # Enter
                 if ($MultiSelect) {
                     try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
-                    if ($MaxSelectionCount -eq 1 -and -not $spaceToggled -and $wrappedItems.Count -gt 0) {
+                    # nothing ticked = the highlighted row (one item needs no SPACE)
+                    if ($wrappedItems.Count -gt 0 -and ($selectedIndices.Count -eq 0 -or ($MaxSelectionCount -eq 1 -and -not $spaceToggled))) {
                         $res = @([int]$wrappedItems[$currentIndex].OriginalIndex)
                         return ,$res
                     }
@@ -569,6 +570,14 @@ function global:Invoke-InteractiveViewportSelection {
             }
             Default {
                 $char = $key.Character
+                if ($MultiSelect -and $MaxSelectionCount -eq 0 -and [int]$char -eq 1) {
+                    # Ctrl+A: tick every row the filter shows; when all of them are ticked already, untick them
+                    $vis = @($wrappedItems | ForEach-Object { [int]$_.OriginalIndex })
+                    $allOn = @($vis | Where-Object { -not $selectedIndices.Contains($_) }).Count -eq 0
+                    foreach ($v in $vis) { if ($allOn) { [void]$selectedIndices.Remove($v) } else { [void]$selectedIndices.Add($v) } }
+                    $spaceToggled = $true
+                    continue
+                }
                 if ($QuitOnQ -and $searchString.Length -eq 0 -and ($char -eq 'q' -or $char -eq 'Q')) {
                     try { [Console]::CursorVisible = $true } catch { Write-RdsIgnored $_ }
                     if ($ReturnIndex) { return -1 } else { return $null }

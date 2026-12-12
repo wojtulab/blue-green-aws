@@ -2,11 +2,11 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "755f688a2006e17ad830b964bcfdc282bfc20a142e565921334b6de019753662"
+      "sha256": "7eb2aac23dfaf92ccf227b53f3c2a38ddbb39fa588604cdcb95e70bdc3f511be"
     },
     {
       "name": "10-core-base.ps1",
-      "sha256": "e30bc3312c984fb5eb8f0fba0d60218701e060ff40982bf623690423e74abc4b"
+      "sha256": "7e47832134e695de3a5402b460596d38a8076fcb58ddfa106f1adbcdc659acc0"
     },
     {
       "name": "10a-core-base.ps1",
@@ -18,11 +18,11 @@
     },
     {
       "name": "20-ui.ps1",
-      "sha256": "0dc89d7cd48194fbd9501030ad1306d2c541a47e151515b647a0c323e431d69c"
+      "sha256": "3c85b0c84ae6e899a1c9bdac334ce6a38a89ab4c40d6fb10aab34c50651b91de"
     },
     {
       "name": "20a-ui.ps1",
-      "sha256": "ea7a229acc3ea9470d9930cf90628f1d001e2e17bc35839711a2850ee8f3723f"
+      "sha256": "0466d00386ff1a8ad14d3b620b4c1d937a4abf9e0e61474beaa951f68da31f8f"
     },
     {
       "name": "21-notifications.ps1",
@@ -34,7 +34,7 @@
     },
     {
       "name": "30-session.ps1",
-      "sha256": "d8f0aa6319cc0719dae9c66b97bd08fac71cde72836167dfb4ec9e44e24a1a92"
+      "sha256": "e8fc4427ac51e6cab14e817f1d89b774741ce0e75e96569422bad6553e3c25c9"
     },
     {
       "name": "31-sso-automation.ps1",
@@ -54,7 +54,7 @@
     },
     {
       "name": "40-ec2-tags-monitor.ps1",
-      "sha256": "88e421acca073c6514fc0fc2886266f310e8d7c0ab08c046d20a460e8953d254"
+      "sha256": "a12e703210c159bc5d3f459aa99a3dd290f5789093be13746cb40f886bee4758"
     },
     {
       "name": "40a-ec2-tags-monitor.ps1",
@@ -66,7 +66,7 @@
     },
     {
       "name": "41a-reports.ps1",
-      "sha256": "7412d854cfe9a298e2ead52973e36ed1b6e1e3de030eb9d14041cbf669f8ae14"
+      "sha256": "a4e80cf332d6c38825c2d4ced7e0312c03f233eee8244eb0b7db179e963d7e8a"
     },
     {
       "name": "41b-patching-analysis.ps1",
@@ -82,15 +82,15 @@
     },
     {
       "name": "42-instances-ops.ps1",
-      "sha256": "3c884500c443a0b65195d8be127f4d9978edf6c22ce11978e28d8f056dfcb50a"
+      "sha256": "7c68b9b8a140c2827bec19cfa4466ab56e5b9a826dd281d1b5a888f772384db2"
     },
     {
       "name": "42a-instances-ops.ps1",
-      "sha256": "bc72dbadcceb94a91255bf2edf2f24032694ab024b040b60843ef2f17726794f"
+      "sha256": "b514e432424f5f64b76b1e74eb0bb5a6cf7b686347b3ad9caf646ddbaf2845be"
     },
     {
       "name": "43-snapshots.ps1",
-      "sha256": "f7f05babc8671c5ecdba98d6fa71f6a7b36206e4fbaffbdb960b0b2b25a8aca7"
+      "sha256": "f61421b465c471d820ec7a20e25ed6a6b03ee2e9addf234756727544003d9a1c"
     },
     {
       "name": "43a-snapshots.ps1",
@@ -126,7 +126,7 @@
     },
     {
       "name": "45-bg-monitor.ps1",
-      "sha256": "ee6efb82bb58a3cdbc2a89ae54dd2b0607a5fb98163c80509cd2f74187c84e80"
+      "sha256": "395196c6d6d27c20390762781d6184c250a005d2039894374e176e005d33f610"
     },
     {
       "name": "45a-bg-checks.ps1",
@@ -134,7 +134,7 @@
     },
     {
       "name": "46-bg-switchover-delete.ps1",
-      "sha256": "530d57f33823897fbf9ec675c401f729cf513250af183b6c2cfe3e9548db7070"
+      "sha256": "a4343e71e92b4d24812961583a1c2d97287e5f49226dcc749b29d09923ba1dbf"
     },
     {
       "name": "46a-bg-switchover-delete.ps1",
@@ -142,7 +142,7 @@
     },
     {
       "name": "46b-bg-switchover-delete.ps1",
-      "sha256": "fc1fc85b4088fd48e8070fe9d44e460e25cddf7f87944cd7153cee832e778104"
+      "sha256": "d4ee57aae2b6e326b5c2b3c1679f6c13d93384c40b12ab20491c731107826138"
     },
     {
       "name": "47-inventory.ps1",
@@ -154,11 +154,11 @@
     },
     {
       "name": "49-instance-class.ps1",
-      "sha256": "0c43f2e3744ab7a5e3984bafed24a4d9e4fa56dd83b042928d3a268c00c16ec1"
+      "sha256": "c50c85dd53ab5c8c5f54f267e218ae56d6513b5c9054a620079a985226c1fda1"
     },
     {
       "name": "90-app.ps1",
-      "sha256": "ad4aea73f93c359765af2cb2ae38950f683ef5712517a28b200e4b7d380411e4"
+      "sha256": "f5504c7f1096c5fa53aed0037261811512fe3365f664a5a6a0b34d8c9149e098"
     },
     {
       "name": "90a-programs.ps1",

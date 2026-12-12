@@ -337,27 +337,28 @@ function Show-StorageHealth {
 }
 
 function Show-InstanceReports-Menu {
-    if (!$global:SelectedInstance) {
-        Write-Host "No active instance selected. Please select an instance first." -ForegroundColor Yellow
-        Start-Sleep -Seconds 2
-        return
-    }
-
-    while ($true) {
-        if ($global:RestartSessionSelection) { return }
-        $menuOptions = @("Details", "Recent Snapshots (Last 5)", "Last 30 Days Snapshots", "Blue/Green Replica Lag", "Database Logs (tail / download / search / follow)", "RDS Events (Last 24h)", "Back")
-        $r = Resolve-MenuResult -Result (Show-Menu -Title "Instance Reports: $($global:SelectedInstance.DBInstanceIdentifier)" -Options $menuOptions) -Count $menuOptions.Count -ExcludeLast 1
-        if ($r.Action -eq 'Refresh') { Get-CachedRDSInstances -Force | Out-Null; continue }
-        if ($r.Action -ne 'Selected') { return }
-        switch ($r.Index) {
-            0 { Show-Instance-Details }
-            1 { Show-RecentSnapshots }
-            2 { Show-Last30DaysSnapshots }
-            3 { Show-BGReplicaLag }
-            4 { Show-DatabaseLogs }
-            5 { Show-RDSEvents }
+    # Instance picked from its own list on entry; $global:SelectedInstance holds it only while this submenu is open
+    # (the reports read it through Get-ReportsActiveInstance).
+    $picked = @(Select-RdsInstanceList -Title 'Instance Reports - DB instance (F5 = refresh)' -Single)
+    if ($picked.Count -eq 0) { return }
+    $global:SelectedInstance = $picked[0]
+    try {
+        while ($true) {
+            if ($global:RestartSessionSelection) { return }
+            $menuOptions = @("Details", "Recent Snapshots (Last 5)", "Last 30 Days Snapshots", "Blue/Green Replica Lag", "Database Logs (tail / download / search / follow)", "RDS Events (Last 24h)", "Back")
+            $r = Resolve-MenuResult -Result (Show-Menu -Title "Instance Reports: $($global:SelectedInstance.DBInstanceIdentifier)" -Options $menuOptions) -Count $menuOptions.Count -ExcludeLast 1
+            if ($r.Action -eq 'Refresh') { Get-CachedRDSInstances -Force | Out-Null; continue }
+            if ($r.Action -ne 'Selected') { return }
+            switch ($r.Index) {
+                0 { Show-Instance-Details }
+                1 { Show-RecentSnapshots }
+                2 { Show-Last30DaysSnapshots }
+                3 { Show-BGReplicaLag }
+                4 { Show-DatabaseLogs }
+                5 { Show-RDSEvents }
+            }
         }
-    }
+    } finally { $global:SelectedInstance = $null }
 }
 
 function global:Get-AwsCallDiagnosticsData {
