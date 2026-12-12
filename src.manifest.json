@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "7eb2aac23dfaf92ccf227b53f3c2a38ddbb39fa588604cdcb95e70bdc3f511be"
+      "sha256": "c48b8ba39b3b4ba198cf1b6393d9be5bfb9471428703ad3d6978f864810c0b22"
     },
     {
       "name": "10-core-base.ps1",
@@ -98,7 +98,7 @@
     },
     {
       "name": "44-bg-create.ps1",
-      "sha256": "4597cf6e18e40bfa634d60c05fa9e832381106069fc45b62f3707e2f89d3ed9d"
+      "sha256": "6db650782e98075ab8932794e3caf2f788147b5914b918fa7001ad6fa83b743f"
     },
     {
       "name": "44a-bg-create.ps1",

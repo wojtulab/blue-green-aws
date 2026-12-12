@@ -650,11 +650,27 @@ function global:Read-BGCreateManualInstanceClass {
     return [PSCustomObject]@{ Action = 'Cancel'; Value = $null }
 }
 
+function global:Get-BGCreateStorageMinimum {
+    <#
+    .DESCRIPTION
+    Smallest allocated storage (GiB) green may get. AWS lets a Blue/Green deployment shrink storage down to
+    used space x 1.2, never below the type minimum (io1/io2 100 GiB, other types 20 GiB). Without a known used
+    size ($UsedGiB $null) shrinking is not offered: the minimum is the current size.
+    #>
+    param([int]$CurrentGiB, $UsedGiB, [string]$StorageType)
+    $typeMin = if (@('io1', 'io2') -contains $StorageType) { 100 } else { 20 }
+    if ($null -eq $UsedGiB) { return [math]::Max($typeMin, $CurrentGiB) }
+    return [int][math]::Max($typeMin, [math]::Ceiling([double]$UsedGiB * 1.2))
+}
+
 function global:Read-BGCreateAdvancedOptions {
     <#
     .DESCRIPTION
-    Optional step (default No): target instance class, storage type, allocated storage, IOPS, throughput
-    and --upgrade-target-storage-config for the green DB instance. Fills the Target* fields of the plan.
+    Optional step (default No): after 'y' a checklist of what to change on the green DB instance (instance class,
+    storage type, allocated storage, IOPS, throughput, --upgrade-target-storage-config); only the ticked items are
+    asked, always in this order. A changed storage type asks IOPS/throughput for the new type by itself.
+    gp3 below the striping threshold (400 GiB; 200 for Oracle/SQL Server) has a fixed baseline: no IOPS/throughput.
+    Allocated storage can shrink to used space x 1.2 (CloudWatch FreeStorageSpace). Fills the Target* fields.
     Not offered for Aurora (the API does not accept these options for clusters).
     Returns 'OK', 'Cancel' or 'Restart'.
     #>
@@ -669,11 +685,34 @@ function global:Read-BGCreateAdvancedOptions {
     $ans = "$(Read-Host 'Change instance class / storage of the green instance? (y/N, Enter = No)')".Trim()
     if ($ans -notmatch '^y(es)?$') { return 'OK' }
 
+    $curClass = [string]$Plan.CurrentInstanceClass
+    $curType = [string]$Plan.CurrentStorageType
+    $curAlloc = 0
+    if ($null -ne $Plan.CurrentAllocatedStorage) { $curAlloc = [int]$Plan.CurrentAllocatedStorage }
+    $none = '-'
+    $items = @(
+        [PSCustomObject]@{ Key = 'class'; Label = "Instance class (current: $curClass)" }
+        [PSCustomObject]@{ Key = 'type'; Label = "Storage type (current: $curType)" }
+        [PSCustomObject]@{ Key = 'alloc'; Label = "Allocated storage (current: $curAlloc GiB; grow or shrink)" })
+    if (@('gp3', 'io1', 'io2') -contains $curType) { $items += [PSCustomObject]@{ Key = 'iops'; Label = "Provisioned IOPS (current: $(if ($Plan.CurrentIops) { $Plan.CurrentIops } else { $none }))" } }
+    if ($curType -eq 'gp3') { $items += [PSCustomObject]@{ Key = 'tp'; Label = "Storage throughput (current: $(if ($Plan.CurrentStorageThroughput) { "$($Plan.CurrentStorageThroughput) MiB/s" } else { $none }))" } }
+    $upgLabel = 'Upgrade storage file system configuration (--upgrade-target-storage-config)'
+    if ($Plan.StorageConfigUpgradeAvailable) { $items += [PSCustomObject]@{ Key = 'upg'; Label = "$upgLabel - AWS reports an upgrade is available"; Color = 'Yellow' } }
+    else { $items += [PSCustomObject]@{ Key = 'upg'; Label = $upgLabel } }
+    while ($true) {
+        $res = Resolve-MenuResult -Result (Show-Menu -Title 'What to change on green - SPACE = tick, ENTER = confirm (none ticked = highlighted)' -Options $items -MultiSelect) -Count $items.Count -MultiSelect
+        if ($res.Action -eq 'Refresh') { continue }
+        if ($res.Action -ne 'Selected') { return $res.Action }
+        break
+    }
+    $want = @{}
+    foreach ($i in @($res.Indices)) { $want[$items[$i].Key] = $true }
+    if ($want.Count -eq 0) { return 'OK' }
+
     # 1. Instance class (orderable classes for the version green will run)
     $engVer = if ($Plan.TargetVersion) { [string]$Plan.TargetVersion } else { [string]$Plan.CurrentVersion }
-    $curClass = [string]$Plan.CurrentInstanceClass
     $force = $false
-    while ($true) {
+    while ($want.class) {
         Write-Log "Fetching orderable instance classes for $($Plan.Engine) $engVer..." -ForegroundColor Green
         $classes = $null
         try {
@@ -705,8 +744,7 @@ function global:Read-BGCreateAdvancedOptions {
     }
 
     # 2. Storage type
-    $curType = [string]$Plan.CurrentStorageType
-    while ($true) {
+    while ($want.type) {
         $opts = @([PSCustomObject]@{ Label = "Keep current ($curType)"; Color = 'Cyan'; Value = $null })
         foreach ($t in @('gp3', 'gp2', 'io1', 'io2')) {
             $isCur = ($t -eq $curType)
@@ -720,35 +758,52 @@ function global:Read-BGCreateAdvancedOptions {
         break
     }
     $effType = if ($Plan.TargetStorageType) { [string]$Plan.TargetStorageType } else { $curType }
-
-    # 3. Allocated storage (GiB, never below the current size)
-    Show-Header
-    Write-Host "[Advanced options] instance class: $(if ($Plan.TargetInstanceClass) { $Plan.TargetInstanceClass } else { "$curClass (unchanged)" }), storage type: $effType" -ForegroundColor Cyan
-    $curAlloc = 0
-    if ($null -ne $Plan.CurrentAllocatedStorage) { $curAlloc = [int]$Plan.CurrentAllocatedStorage }
-    $r = Read-BGCreateInteger -Prompt "Allocated storage in GiB [Enter = keep $curAlloc, 'q' = quit]" -Min ([math]::Max(1, $curAlloc)) -Max 65536
-    if ($r.Action -ne 'OK') { return $r.Action }
-    if ($null -ne $r.Value -and $r.Value -ne $curAlloc) { $Plan.TargetAllocatedStorage = $r.Value }
-    $effAlloc = if ($Plan.TargetAllocatedStorage) { [int]$Plan.TargetAllocatedStorage } else { $curAlloc }
-
-    # 4. Provisioned IOPS (gp3 / io1 / io2)
-    # When the storage type changes, the current IOPS/throughput are not "kept": any typed value is sent.
     $typeChanged = [bool]$Plan.TargetStorageType
-    if (@('gp3', 'io1', 'io2') -contains $effType) {
-        $curIops = $null
-        if ($Plan.CurrentIops -and -not $typeChanged) { $curIops = [int]$Plan.CurrentIops }
-        $needIops = (@('io1', 'io2') -contains $effType) -and (@('io1', 'io2') -notcontains $curType)
-        if ($effType -eq 'gp3' -and $effAlloc -lt 400) {
-            Write-Host "  NOTE: gp3 below 400 GiB has a fixed baseline (3000 IOPS, 125 MiB/s) for MySQL, MariaDB and PostgreSQL - AWS rejects other values." -ForegroundColor DarkGray
+    if ($want.type -or $want.alloc -or $want.iops -or $want.tp) {
+        Show-Header
+        Write-Host "[Advanced options] instance class: $(if ($Plan.TargetInstanceClass) { $Plan.TargetInstanceClass } else { "$curClass (unchanged)" }), storage type: $effType" -ForegroundColor Cyan
+    }
+
+    # 3. Allocated storage (GiB): grow, or shrink down to used space x 1.2. Also asked when the new type needs more (io1/io2: 100 GiB).
+    if ($want.alloc -or $curAlloc -lt (Get-BGCreateStorageMinimum -CurrentGiB 0 -UsedGiB 0 -StorageType $effType)) {
+        $usedGiB = $null
+        try {
+            $m = Get-RDSCloudWatchMetricsBatch -InstanceIds @([string]$Plan.InstanceId) -MetricNames @('FreeStorageSpace') -Statistic 'Minimum' -Period 300 -LookbackMinutes 30 -Reduce 'Minimum'
+            $free = if ($m -and $m.ContainsKey([string]$Plan.InstanceId)) { $m[[string]$Plan.InstanceId]['FreeStorageSpace'] } else { $null }
+            if ($null -ne $free -and $curAlloc -gt 0) { $usedGiB = [math]::Max(0, $curAlloc - ([double]$free / 1GB)) }
+        } catch { Write-RdsIgnored $_ }
+        $minAlloc = Get-BGCreateStorageMinimum -CurrentGiB $curAlloc -UsedGiB $usedGiB -StorageType $effType
+        if ($null -ne $usedGiB) {
+            Write-Host ("  Used: {0:N0} GiB of {1} GiB - green can shrink down to {2} GiB (used x 1.2). Shrinking upgrades the storage configuration and the creation takes longer." -f $usedGiB, $curAlloc, $minAlloc) -ForegroundColor DarkGray
+        } else {
+            Write-Host "  Used space unknown (no CloudWatch FreeStorageSpace) - shrinking is not offered." -ForegroundColor DarkGray
         }
+        $keepText = if ($curAlloc -ge $minAlloc) { "Enter = keep $curAlloc" } else { "Enter = keep $curAlloc is below the $effType minimum - required" }
+        $r = Read-BGCreateInteger -Prompt "Allocated storage in GiB, $minAlloc-65536 [$keepText, 'q' = quit]" -Min $minAlloc -Max 65536 -Required:($curAlloc -lt $minAlloc)
+        if ($r.Action -ne 'OK') { return $r.Action }
+        if ($null -ne $r.Value -and $r.Value -ne $curAlloc) { $Plan.TargetAllocatedStorage = $r.Value }
+    }
+    $effAlloc = if ($Plan.TargetAllocatedStorage) { [int]$Plan.TargetAllocatedStorage } else { $curAlloc }
+    $gp3Fixed = ($effType -eq 'gp3') -and -not (Test-BGReadReplicaSupportsGp3CustomPerf -Engine ([string]$Plan.Engine) -AllocatedStorage $effAlloc)
+    if ($gp3Fixed -and ($want.iops -or $want.tp -or $typeChanged)) {
+        Write-Host "  gp3 at $effAlloc GiB has a fixed baseline (3000 IOPS, 125 MiB/s) - AWS rejects other values, so IOPS and throughput are not asked." -ForegroundColor DarkGray
+    }
+
+    # 4. Provisioned IOPS (gp3 above the threshold / io1 / io2). io1 <-> io2 offers the current IOPS and sends it.
+    if (($want.iops -or $typeChanged) -and -not $gp3Fixed -and @('gp3', 'io1', 'io2') -contains $effType) {
+        $ioToIo = $typeChanged -and (@('io1', 'io2') -contains $effType) -and (@('io1', 'io2') -contains $curType)
+        $curIops = $null
+        if ($Plan.CurrentIops -and (-not $typeChanged -or $ioToIo)) { $curIops = [int]$Plan.CurrentIops }
+        $needIops = (@('io1', 'io2') -contains $effType) -and -not $curIops
         $keep = if ($needIops) { "required for $effType" } elseif ($curIops) { "Enter = keep $curIops" } else { 'Enter = AWS default' }
         $r = Read-BGCreateInteger -Prompt "Provisioned IOPS [$keep, 'q' = quit]" -Min 1 -Max 1000000 -Required:$needIops
         if ($r.Action -ne 'OK') { return $r.Action }
         if ($null -ne $r.Value -and $r.Value -ne $curIops) { $Plan.TargetIops = $r.Value }
+        elseif ($ioToIo -and $curIops) { $Plan.TargetIops = $curIops }   # sent explicitly: AWS is not asked to carry it over
     }
 
-    # 5. Storage throughput (gp3)
-    if ($effType -eq 'gp3') {
+    # 5. Storage throughput (gp3 above the threshold)
+    if (($want.tp -or $typeChanged) -and -not $gp3Fixed -and $effType -eq 'gp3') {
         $curTp = $null
         if ($Plan.CurrentStorageThroughput -and -not $typeChanged) { $curTp = [int]$Plan.CurrentStorageThroughput }
         $keep = if ($curTp) { "Enter = keep $curTp" } else { 'Enter = AWS default' }
@@ -757,10 +812,8 @@ function global:Read-BGCreateAdvancedOptions {
         if ($null -ne $r.Value -and $r.Value -ne $curTp) { $Plan.TargetStorageThroughput = $r.Value }
     }
 
-    # 6. Storage file system configuration upgrade
-    $hint = if ($Plan.StorageConfigUpgradeAvailable) { ' - AWS reports an upgrade is available' } else { '' }
-    $u = "$(Read-Host "Upgrade the storage file system configuration of green (--upgrade-target-storage-config$hint)? (y/N)")".Trim()
-    if ($u -match '^y(es)?$') { $Plan.UpgradeStorageConfig = $true }
+    # 6. Storage file system configuration upgrade: ticking it is the answer
+    if ($want.upg) { $Plan.UpgradeStorageConfig = $true }
     return 'OK'
 }
 
