@@ -141,7 +141,8 @@ function global:Get-BGReadReplicaConfigSnapshot {
         [string]$PrimaryRegion = '',
         [string]$ReplicaRegion = '',
         [string]$ProfileName = $global:AWSProfile,
-        [string]$AccountId = $global:AWSAccountId
+        [string]$AccountId = $global:AWSAccountId,
+        [hashtable]$ExtraInfo = $null
     )
     if ([string]::IsNullOrWhiteSpace($ReplicaRegion)) { $ReplicaRegion = $PrimaryRegion }
     $primaryVpc = ''
@@ -161,20 +162,47 @@ function global:Get-BGReadReplicaConfigSnapshot {
     if ($ReplicaInstance.PSObject.Properties['VpcSecurityGroups'] -and $ReplicaInstance.VpcSecurityGroups) {
         $sgIds = @($ReplicaInstance.VpcSecurityGroups | Where-Object { $_ -and $_.VpcSecurityGroupId } | ForEach-Object { [string]$_.VpcSecurityGroupId } | Sort-Object -Unique)
     }
+    $getProp = {
+        param($Obj, [string]$Name)
+        if ($null -eq $Obj) { return $null }
+        if ($Obj -is [System.Collections.IDictionary]) {
+            if ($Obj.Contains($Name)) { return $Obj[$Name] }
+            return $null
+        }
+        $p = $Obj.PSObject.Properties[$Name]
+        if ($p) { return $p.Value }
+        return $null
+    }
+
     $pgName = ''
+    $pgStatus = ''
     if ($ReplicaInstance.PSObject.Properties['DBParameterGroups'] -and $ReplicaInstance.DBParameterGroups) {
-        $firstPg = @($ReplicaInstance.DBParameterGroups | Where-Object { $_ -and $_.DBParameterGroupName }) | Select-Object -First 1
-        if ($firstPg) { $pgName = [string]$firstPg.DBParameterGroupName }
+        $firstPg = @($ReplicaInstance.DBParameterGroups | Where-Object { $_ -and (& $getProp $_ 'DBParameterGroupName') }) | Select-Object -First 1
+        if ($firstPg) {
+            $pgName = [string](& $getProp $firstPg 'DBParameterGroupName')
+            $pgStVal = & $getProp $firstPg 'ParameterApplyStatus'
+            if ($pgStVal) { $pgStatus = [string]$pgStVal }
+        }
     }
     $ogName = ''
+    $ogStatus = ''
     if ($ReplicaInstance.PSObject.Properties['OptionGroupMemberships'] -and $ReplicaInstance.OptionGroupMemberships) {
-        $firstOg = @($ReplicaInstance.OptionGroupMemberships | Where-Object { $_ -and $_.OptionGroupName }) | Select-Object -First 1
-        if ($firstOg) { $ogName = [string]$firstOg.OptionGroupName }
+        $firstOg = @($ReplicaInstance.OptionGroupMemberships | Where-Object { $_ -and (& $getProp $_ 'OptionGroupName') }) | Select-Object -First 1
+        if ($firstOg) {
+            $ogName = [string](& $getProp $firstOg 'OptionGroupName')
+            $ogStVal = & $getProp $firstOg 'Status'
+            if ($ogStVal) { $ogStatus = [string]$ogStVal }
+        }
     }
     $port = $null
-    if ($ReplicaInstance.PSObject.Properties['Endpoint'] -and $ReplicaInstance.Endpoint -and $ReplicaInstance.Endpoint.Port) {
-        $port = [int]$ReplicaInstance.Endpoint.Port
-    } elseif ($ReplicaInstance.PSObject.Properties['DbInstancePort'] -and [int]$ReplicaInstance.DbInstancePort -gt 0) {
+    $endpointAddr = ''
+    if ($ReplicaInstance.PSObject.Properties['Endpoint'] -and $ReplicaInstance.Endpoint) {
+        $epPort = & $getProp $ReplicaInstance.Endpoint 'Port'
+        if ($epPort) { $port = [int]$epPort }
+        $epAddr = & $getProp $ReplicaInstance.Endpoint 'Address'
+        if ($epAddr) { $endpointAddr = [string]$epAddr }
+    }
+    if ($null -eq $port -and $ReplicaInstance.PSObject.Properties['DbInstancePort'] -and [int]$ReplicaInstance.DbInstancePort -gt 0) {
         $port = [int]$ReplicaInstance.DbInstancePort
     }
 
@@ -184,8 +212,99 @@ function global:Get-BGReadReplicaConfigSnapshot {
     }
 
     $normTags = @()
-    foreach ($t in @($Tags | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Key) })) {
-        $normTags += [PSCustomObject][ordered]@{ Key = [string]$t.Key; Value = [string]$t.Value }
+    foreach ($t in @($Tags | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string](& $getProp $_ 'Key')) })) {
+        $normTags += [PSCustomObject][ordered]@{ Key = [string](& $getProp $t 'Key'); Value = [string](& $getProp $t 'Value') }
+    }
+
+    $procFeatures = @()
+    if ($ReplicaInstance.PSObject.Properties['ProcessorFeatures'] -and $ReplicaInstance.ProcessorFeatures) {
+        foreach ($pf in @($ReplicaInstance.ProcessorFeatures | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string](& $getProp $_ 'Name')) })) {
+            $pfVal = & $getProp $pf 'Value'
+            $procFeatures += [PSCustomObject][ordered]@{
+                Name  = [string](& $getProp $pf 'Name')
+                Value = $(if ($null -ne $pfVal) { [string]$pfVal } else { '' })
+            }
+        }
+    }
+
+    $assocRoles = @()
+    if ($ReplicaInstance.PSObject.Properties['AssociatedRoles'] -and $ReplicaInstance.AssociatedRoles) {
+        foreach ($ar in @($ReplicaInstance.AssociatedRoles | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string](& $getProp $_ 'RoleArn')) })) {
+            $arFeat = & $getProp $ar 'FeatureName'
+            $arStat = & $getProp $ar 'Status'
+            $assocRoles += [PSCustomObject][ordered]@{
+                RoleArn     = [string](& $getProp $ar 'RoleArn')
+                FeatureName = $(if ($arFeat) { [string]$arFeat } else { '' })
+                Status      = $(if ($arStat) { [string]$arStat } else { '' })
+            }
+        }
+    }
+
+    $domainMemberships = @()
+    if ($ReplicaInstance.PSObject.Properties['DomainMemberships'] -and $ReplicaInstance.DomainMemberships) {
+        foreach ($dm in @($ReplicaInstance.DomainMemberships | Where-Object { $_ })) {
+            $dmDnsRaw = & $getProp $dm 'DnsIps'
+            $dmDns = @()
+            if ($dmDnsRaw) {
+                $dmDns = @($dmDnsRaw | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+            }
+            $dmDom = & $getProp $dm 'Domain'
+            $dmSt  = & $getProp $dm 'Status'
+            $dmFq  = & $getProp $dm 'FQDN'
+            $dmRol = & $getProp $dm 'IAMRoleName'
+            $dmOu  = & $getProp $dm 'OU'
+            $dmSec = & $getProp $dm 'AuthSecretArn'
+            $domainMemberships += [PSCustomObject][ordered]@{
+                Domain        = $(if ($dmDom) { [string]$dmDom } else { '' })
+                Status        = $(if ($dmSt) { [string]$dmSt } else { '' })
+                FQDN          = $(if ($dmFq) { [string]$dmFq } else { '' })
+                IAMRoleName   = $(if ($dmRol) { [string]$dmRol } else { '' })
+                OU            = $(if ($dmOu) { [string]$dmOu } else { '' })
+                AuthSecretArn = $(if ($dmSec) { [string]$dmSec } else { '' })
+                DnsIps        = @($dmDns)
+            }
+        }
+    }
+
+    $pendingMods = $null
+    if ($ReplicaInstance.PSObject.Properties['PendingModifiedValues'] -and $ReplicaInstance.PendingModifiedValues) {
+        $pmObj = $ReplicaInstance.PendingModifiedValues
+        $pmMap = [ordered]@{}
+        if ($pmObj -is [System.Collections.IDictionary]) {
+            foreach ($k in $pmObj.Keys) {
+                $v = $pmObj[$k]
+                if ($null -ne $v -and -not ($v -is [string] -and [string]::IsNullOrWhiteSpace($v)) -and -not ($v -is [System.Collections.ICollection] -and $v.Count -eq 0)) {
+                    $pmMap[[string]$k] = $v
+                }
+            }
+        } else {
+            foreach ($prop in $pmObj.PSObject.Properties) {
+                $v = $prop.Value
+                if ($null -ne $v -and -not ($v -is [string] -and [string]::IsNullOrWhiteSpace($v)) -and -not ($v -is [System.Collections.ICollection] -and $v.Count -eq 0)) {
+                    $pmMap[[string]$prop.Name] = $v
+                }
+            }
+        }
+        if ($pmMap.Count -gt 0) { $pendingMods = [PSCustomObject]$pmMap }
+    }
+
+    $cascadingReplicas = @()
+    if ($ReplicaInstance.PSObject.Properties['ReadReplicaDBInstanceIdentifiers'] -and $ReplicaInstance.ReadReplicaDBInstanceIdentifiers) {
+        $cascadingReplicas += @($ReplicaInstance.ReadReplicaDBInstanceIdentifiers | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+    }
+    if ($ReplicaInstance.PSObject.Properties['ReadReplicaDBClusterIdentifiers'] -and $ReplicaInstance.ReadReplicaDBClusterIdentifiers) {
+        $cascadingReplicas += @($ReplicaInstance.ReadReplicaDBClusterIdentifiers | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+    }
+
+    $primaryAlloc = if ($PrimaryInstance.PSObject.Properties['AllocatedStorage'] -and $PrimaryInstance.AllocatedStorage) { [int]$PrimaryInstance.AllocatedStorage } else { 0 }
+    $extDeps = $null
+    if ($ExtraInfo -and ($ExtraInfo.ContainsKey('CloudWatchAlarms') -or $ExtraInfo.ContainsKey('EventSubscriptions'))) {
+        $cwList = if ($ExtraInfo.ContainsKey('CloudWatchAlarms') -and $ExtraInfo['CloudWatchAlarms']) { @($ExtraInfo['CloudWatchAlarms'] | ForEach-Object { [string]$_ }) } else { @() }
+        $esList = if ($ExtraInfo.ContainsKey('EventSubscriptions') -and $ExtraInfo['EventSubscriptions']) { @($ExtraInfo['EventSubscriptions'] | ForEach-Object { [string]$_ }) } else { @() }
+        $extDeps = [PSCustomObject][ordered]@{
+            CloudWatchAlarms   = @($cwList)
+            EventSubscriptions = @($esList)
+        }
     }
 
     $piEnabled = [bool]($ReplicaInstance.PSObject.Properties['PerformanceInsightsEnabled'] -and $ReplicaInstance.PerformanceInsightsEnabled)
@@ -196,13 +315,18 @@ function global:Get-BGReadReplicaConfigSnapshot {
 
     $cfg = [PSCustomObject][ordered]@{
         DBInstanceIdentifier                 = [string]$ReplicaInstance.DBInstanceIdentifier
+        DbiResourceId                        = $(if ($ReplicaInstance.PSObject.Properties['DbiResourceId'] -and $ReplicaInstance.DbiResourceId) { [string]$ReplicaInstance.DbiResourceId } else { '' })
+        EndpointAddress                      = $endpointAddr
         SourceDBInstanceIdentifier           = [string]$PrimaryInstance.DBInstanceIdentifier
         SourceDBInstanceArn                  = [string]$PrimaryInstance.DBInstanceArn
         Engine                               = [string]$ReplicaInstance.Engine
         EngineVersion                        = [string]$ReplicaInstance.EngineVersion
+        EngineLifecycleSupport               = $(if ($ReplicaInstance.PSObject.Properties['EngineLifecycleSupport'] -and $ReplicaInstance.EngineLifecycleSupport) { [string]$ReplicaInstance.EngineLifecycleSupport } else { '' })
         DBInstanceClass                      = [string]$ReplicaInstance.DBInstanceClass
         LicenseModel                         = [string]$ReplicaInstance.LicenseModel
+        ReplicaMode                          = $(if ($ReplicaInstance.PSObject.Properties['ReplicaMode'] -and $ReplicaInstance.ReplicaMode) { [string]$ReplicaInstance.ReplicaMode } else { '' })
         AvailabilityZone                     = [string]$ReplicaInstance.AvailabilityZone
+        SecondaryAvailabilityZone            = $(if ($ReplicaInstance.PSObject.Properties['SecondaryAvailabilityZone'] -and $ReplicaInstance.SecondaryAvailabilityZone) { [string]$ReplicaInstance.SecondaryAvailabilityZone } else { '' })
         MultiAZ                              = [bool]$ReplicaInstance.MultiAZ
         PubliclyAccessible                   = [bool]$ReplicaInstance.PubliclyAccessible
         Port                                 = $port
@@ -219,8 +343,11 @@ function global:Get-BGReadReplicaConfigSnapshot {
         KmsKeyId                             = $(if ($ReplicaInstance.PSObject.Properties['KmsKeyId']) { [string]$ReplicaInstance.KmsKeyId } else { '' })
         DedicatedLogVolume                   = [bool]($ReplicaInstance.PSObject.Properties['DedicatedLogVolume'] -and $ReplicaInstance.DedicatedLogVolume)
         DBParameterGroupName                 = $pgName
+        DBParameterGroupApplyStatus          = $pgStatus
         OptionGroupName                      = $ogName
+        OptionGroupStatus                    = $ogStatus
         AutoMinorVersionUpgrade              = [bool]$ReplicaInstance.AutoMinorVersionUpgrade
+        UpgradeRolloutOrder                  = $(if ($ReplicaInstance.PSObject.Properties['UpgradeRolloutOrder'] -and $ReplicaInstance.UpgradeRolloutOrder) { [string]$ReplicaInstance.UpgradeRolloutOrder } else { '' })
         CopyTagsToSnapshot                   = [bool]$ReplicaInstance.CopyTagsToSnapshot
         DeletionProtection                   = [bool]$ReplicaInstance.DeletionProtection
         IAMDatabaseAuthenticationEnabled     = [bool]$ReplicaInstance.IAMDatabaseAuthenticationEnabled
@@ -230,42 +357,55 @@ function global:Get-BGReadReplicaConfigSnapshot {
         PerformanceInsightsEnabled           = $piEnabled
         PerformanceInsightsKMSKeyId          = $piKms
         PerformanceInsightsRetentionPeriod   = $piRet
+        DatabaseInsightsMode                 = $(if ($ReplicaInstance.PSObject.Properties['DatabaseInsightsMode'] -and $ReplicaInstance.DatabaseInsightsMode) { [string]$ReplicaInstance.DatabaseInsightsMode } else { '' })
         EnabledCloudwatchLogsExports         = @($logExports)
         BackupRetentionPeriod                = $(if ($ReplicaInstance.PSObject.Properties['BackupRetentionPeriod'] -and $null -ne $ReplicaInstance.BackupRetentionPeriod) { [int]$ReplicaInstance.BackupRetentionPeriod } else { 0 })
         PreferredBackupWindow                = $(if ($ReplicaInstance.PSObject.Properties['PreferredBackupWindow']) { [string]$ReplicaInstance.PreferredBackupWindow } else { '' })
+        BackupTarget                         = $(if ($ReplicaInstance.PSObject.Properties['BackupTarget'] -and $ReplicaInstance.BackupTarget) { [string]$ReplicaInstance.BackupTarget } else { '' })
         PreferredMaintenanceWindow           = $(if ($ReplicaInstance.PSObject.Properties['PreferredMaintenanceWindow']) { [string]$ReplicaInstance.PreferredMaintenanceWindow } else { '' })
+        CustomerOwnedIpEnabled               = [bool]($ReplicaInstance.PSObject.Properties['CustomerOwnedIpEnabled'] -and $ReplicaInstance.CustomerOwnedIpEnabled)
+        CustomIamInstanceProfile             = $(if ($ReplicaInstance.PSObject.Properties['CustomIamInstanceProfile'] -and $ReplicaInstance.CustomIamInstanceProfile) { [string]$ReplicaInstance.CustomIamInstanceProfile } else { '' })
+        ProcessorFeatures                    = @($procFeatures)
+        AssociatedRoles                      = @($assocRoles)
+        DomainMemberships                    = @($domainMemberships)
+        PendingModifiedValues                = $pendingMods
+        CascadingReadReplicas                = @($cascadingReplicas)
         Tags                                 = @($normTags)
     }
 
     return [PSCustomObject][ordered]@{
-        SchemaVersion        = 1
-        Status               = 'BACKED_UP'
-        SavedAtUtc           = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        Profile              = [string]$ProfileName
-        AccountId            = [string]$AccountId
-        PrimaryRegion        = [string]$PrimaryRegion
-        ReplicaRegion        = [string]$ReplicaRegion
-        IsCrossRegion        = $isCross
-        PrimaryId            = [string]$PrimaryInstance.DBInstanceIdentifier
-        PrimaryArn           = [string]$PrimaryInstance.DBInstanceArn
-        PrimaryVpcId         = $primaryVpc
-        PrimaryEngine        = [string]$PrimaryInstance.Engine
-        PrimaryEngineVersion = [string]$PrimaryInstance.EngineVersion
-        ReplicaId            = [string]$ReplicaInstance.DBInstanceIdentifier
-        ReplicaArn           = [string]$ReplicaInstance.DBInstanceArn
-        ReplicaVpcId         = $replicaVpc
-        SameVpc              = $sameVpc
-        BGDeploymentId       = $null
-        BGDeploymentName     = $null
-        DeletedAtUtc         = $null
-        RecreatedAtUtc       = $null
-        PostModifyPending    = $false
-        PostModifyArgs       = @()
+        SchemaVersion            = 2
+        Status                   = 'BACKED_UP'
+        SavedAtUtc               = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        Profile                  = [string]$ProfileName
+        AccountId                = [string]$AccountId
+        PrimaryRegion            = [string]$PrimaryRegion
+        ReplicaRegion            = [string]$ReplicaRegion
+        IsCrossRegion            = $isCross
+        PrimaryId                = [string]$PrimaryInstance.DBInstanceIdentifier
+        PrimaryArn               = [string]$PrimaryInstance.DBInstanceArn
+        PrimaryVpcId             = $primaryVpc
+        PrimaryEngine            = [string]$PrimaryInstance.Engine
+        PrimaryEngineVersion     = [string]$PrimaryInstance.EngineVersion
+        PrimaryAllocatedStorage  = $primaryAlloc
+        ReplicaId                = [string]$ReplicaInstance.DBInstanceIdentifier
+        ReplicaArn               = [string]$ReplicaInstance.DBInstanceArn
+        ReplicaVpcId             = $replicaVpc
+        SameVpc                  = $sameVpc
+        BGDeploymentId           = $null
+        BGDeploymentName         = $null
+        DeletedAtUtc             = $null
+        RecreatedAtUtc           = $null
+        PostModifyPending        = $false
+        PostModifyArgs           = @()
+        PostRoleArgs             = @()
         PostModifyCompletedAtUtc = $null
-        ReportMdPath         = $null
-        ReportHtmlPath       = $null
-        StatePath            = $null
-        Config               = $cfg
+        ReportMdPath             = $null
+        ReportHtmlPath           = $null
+        StatePath                = $null
+        ExternalDependencies     = $extDeps
+        Config                   = $cfg
+        RawDescribeInstance      = $ReplicaInstance
     }
 }
 
@@ -416,6 +556,55 @@ function global:Get-BGReadReplicaCreateArguments {
             $a.Add('--performance-insights-retention-period'); $a.Add([string][int]$c.PerformanceInsightsRetentionPeriod)
         }
     }
+    if ($c.PSObject.Properties['DatabaseInsightsMode'] -and ([string]$c.DatabaseInsightsMode -ieq 'advanced')) {
+        $a.Add('--database-insights-mode'); $a.Add([string]$c.DatabaseInsightsMode)
+    }
+    $pfs = if ($c.PSObject.Properties['ProcessorFeatures'] -and $c.ProcessorFeatures) {
+        @($c.ProcessorFeatures | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Name) -and -not [string]::IsNullOrWhiteSpace([string]$_.Value) })
+    } else { @() }
+    if ($pfs.Count -gt 0) {
+        $a.Add('--processor-features')
+        foreach ($pf in $pfs) { $a.Add("Name=$($pf.Name),Value=$($pf.Value)") }
+    }
+    if ($c.PSObject.Properties['ReplicaMode'] -and -not [string]::IsNullOrWhiteSpace([string]$c.ReplicaMode)) {
+        $a.Add('--replica-mode'); $a.Add([string]$c.ReplicaMode)
+    }
+    if ($c.PSObject.Properties['UpgradeRolloutOrder'] -and -not [string]::IsNullOrWhiteSpace([string]$c.UpgradeRolloutOrder)) {
+        $a.Add('--upgrade-rollout-order'); $a.Add([string]$c.UpgradeRolloutOrder)
+    }
+    if ($c.PSObject.Properties['BackupTarget'] -and -not [string]::IsNullOrWhiteSpace([string]$c.BackupTarget) -and ([string]$c.BackupTarget -ine 'region')) {
+        $a.Add('--backup-target'); $a.Add([string]$c.BackupTarget)
+    }
+    if ($c.PSObject.Properties['CustomIamInstanceProfile'] -and -not [string]::IsNullOrWhiteSpace([string]$c.CustomIamInstanceProfile)) {
+        $a.Add('--custom-iam-instance-profile'); $a.Add([string]$c.CustomIamInstanceProfile)
+    }
+    $domains = if ($c.PSObject.Properties['DomainMemberships'] -and $c.DomainMemberships) {
+        @($c.DomainMemberships | Where-Object { $_ -and ([string]$_.Status -ine 'pending-delete') -and (-not [string]::IsNullOrWhiteSpace([string]$_.Domain) -or -not [string]::IsNullOrWhiteSpace([string]$_.FQDN)) })
+    } else { @() }
+    if ($domains.Count -gt 0) {
+        $dm = $domains[0]
+        if ($dm.PSObject.Properties['Domain'] -and -not [string]::IsNullOrWhiteSpace([string]$dm.Domain)) {
+            $a.Add('--domain'); $a.Add([string]$dm.Domain)
+            if ($dm.PSObject.Properties['IAMRoleName'] -and -not [string]::IsNullOrWhiteSpace([string]$dm.IAMRoleName)) {
+                $a.Add('--domain-iam-role-name'); $a.Add([string]$dm.IAMRoleName)
+            }
+        } elseif ($dm.PSObject.Properties['FQDN'] -and -not [string]::IsNullOrWhiteSpace([string]$dm.FQDN)) {
+            $a.Add('--domain-fqdn'); $a.Add([string]$dm.FQDN)
+            if ($dm.PSObject.Properties['OU'] -and -not [string]::IsNullOrWhiteSpace([string]$dm.OU)) {
+                $a.Add('--domain-ou'); $a.Add([string]$dm.OU)
+            }
+            if ($dm.PSObject.Properties['AuthSecretArn'] -and -not [string]::IsNullOrWhiteSpace([string]$dm.AuthSecretArn)) {
+                $a.Add('--domain-auth-secret-arn'); $a.Add([string]$dm.AuthSecretArn)
+            }
+            $dnsIps = if ($dm.PSObject.Properties['DnsIps'] -and $dm.DnsIps) {
+                @($dm.DnsIps | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+            } else { @() }
+            if ($dnsIps.Count -gt 0) {
+                $a.Add('--domain-dns-ips')
+                foreach ($ip in $dnsIps) { $a.Add([string]$ip) }
+            }
+        }
+    }
     $logs = @($c.EnabledCloudwatchLogsExports | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     if ($logs.Count -gt 0) {
         $a.Add('--enable-cloudwatch-logs-exports')
@@ -446,7 +635,8 @@ function global:Get-BGReadReplicaPostModifyArguments {
         [string]$ProfileName,
         [string]$TargetParameterGroup,
         [switch]$OmitParameterGroup,
-        [string]$PrimaryParameterGroup
+        [string]$PrimaryParameterGroup,
+        [int]$PrimaryAllocatedStorage = 0
     )
     $c = $Snapshot.Config
     if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = [string]$Snapshot.Profile }
@@ -478,6 +668,17 @@ function global:Get-BGReadReplicaPostModifyArguments {
     }
     if ($c.CACertificateIdentifier) {
         $extra.Add('--ca-certificate-identifier'); $extra.Add([string]$c.CACertificateIdentifier)
+    }
+    $effPrimaryAlloc = if ($PrimaryAllocatedStorage -gt 0) {
+        $PrimaryAllocatedStorage
+    } elseif ($Snapshot.PSObject.Properties['PrimaryAllocatedStorage'] -and $Snapshot.PrimaryAllocatedStorage) {
+        [int]$Snapshot.PrimaryAllocatedStorage
+    } else { 0 }
+    if ($c.AllocatedStorage -and [int]$c.AllocatedStorage -gt 0 -and $effPrimaryAlloc -gt 0 -and [int]$c.AllocatedStorage -gt $effPrimaryAlloc) {
+        $extra.Add('--allocated-storage'); $extra.Add([string][int]$c.AllocatedStorage)
+    }
+    if ($c.PSObject.Properties['EngineLifecycleSupport'] -and ([string]$c.EngineLifecycleSupport -ieq 'open-source-rds-extended-support-disabled')) {
+        $extra.Add('--engine-lifecycle-support'); $extra.Add([string]$c.EngineLifecycleSupport)
     }
     if ($extra.Count -eq 0) { return @() }
 
@@ -534,6 +735,102 @@ function global:Get-BGReadReplicaPendingModifyArgs {
     return @(Get-BGReadReplicaPostModifyArguments -Snapshot $Record -ProfileName $ProfileName)
 }
 
+function global:Get-BGReadReplicaPostRoleArguments {
+    <#
+    .DESCRIPTION
+    Returns an array of objects ({ RoleArn; FeatureName; Args }) for aws rds add-role-to-db-instance
+    commands needed to re-attach IAM roles saved in AssociatedRoles once the recreated replica is available.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Snapshot,
+        [string]$ProfileName
+    )
+    $c = $Snapshot.Config
+    if (-not $c -or -not $c.PSObject.Properties['AssociatedRoles'] -or -not $c.AssociatedRoles) { return @() }
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = [string]$Snapshot.Profile }
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = [string]$global:AWSProfile }
+    $reg = if ($Snapshot.ReplicaRegion) { [string]$Snapshot.ReplicaRegion } else { [string]$Snapshot.PrimaryRegion }
+
+    $cmds = New-Object System.Collections.Generic.List[object]
+    foreach ($ar in @($c.AssociatedRoles)) {
+        if (-not $ar -or [string]::IsNullOrWhiteSpace([string]$ar.RoleArn)) { continue }
+        if ($ar.PSObject.Properties['Status'] -and ([string]$ar.Status -ieq 'PENDING_DELETION')) { continue }
+        $a = New-Object System.Collections.Generic.List[string]
+        foreach ($x in @('rds', 'add-role-to-db-instance', '--db-instance-identifier', [string]$c.DBInstanceIdentifier, '--role-arn', [string]$ar.RoleArn)) { $a.Add($x) }
+        $feat = if ($ar.PSObject.Properties['FeatureName'] -and -not [string]::IsNullOrWhiteSpace([string]$ar.FeatureName)) { [string]$ar.FeatureName } else { '' }
+        if ($feat) {
+            $a.Add('--feature-name'); $a.Add($feat)
+        }
+        if ($ProfileName) { $a.Add('--profile'); $a.Add($ProfileName) }
+        if ($reg) { $a.Add('--region'); $a.Add($reg) }
+        $cmds.Add([PSCustomObject][ordered]@{
+            RoleArn     = [string]$ar.RoleArn
+            FeatureName = $feat
+            Args        = $a.ToArray()
+        })
+    }
+    return @($cmds.ToArray())
+}
+
+function global:Get-BGReadReplicaPendingRoleArgs {
+    <#
+    .DESCRIPTION
+    Returns the pending post-create add-role-to-db-instance command objects ({ RoleArn; FeatureName; Args })
+    for a saved Read Replica record.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Record,
+        [string]$ProfileName
+    )
+    if (-not $Record) { return @() }
+    $st = [string]$Record.Status
+    if ($st -eq 'DISMISSED' -or $st -eq 'DELETED_PRE_BG' -or $st -eq 'BACKED_UP') { return @() }
+    $isPending = ($st -eq 'AWAITING_POST_MODIFY') -or ($Record.PSObject.Properties['PostModifyPending'] -and [bool]$Record.PostModifyPending)
+    if (-not $isPending) { return @() }
+
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = [string]$global:AWSProfile }
+    $saved = New-Object System.Collections.Generic.List[object]
+    if ($Record.PSObject.Properties['PostRoleArgs'] -and $Record.PostRoleArgs) {
+        foreach ($entry in @($Record.PostRoleArgs)) {
+            if ($null -eq $entry) { continue }
+            if ($entry.PSObject.Properties['Args'] -and $entry.Args) {
+                $arr = @($entry.Args | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+                if ($arr.Count -gt 0) {
+                    $saved.Add([PSCustomObject][ordered]@{
+                        RoleArn     = $(if ($entry.PSObject.Properties['RoleArn']) { [string]$entry.RoleArn } else { '' })
+                        FeatureName = $(if ($entry.PSObject.Properties['FeatureName']) { [string]$entry.FeatureName } else { '' })
+                        Args        = $arr
+                    })
+                }
+            }
+        }
+    }
+    if ($saved.Count -gt 0) {
+        if (-not $ProfileName) { return @($saved.ToArray()) }
+        $rewritten = New-Object System.Collections.Generic.List[object]
+        foreach ($item in $saved) {
+            $cmd = @($item.Args)
+            $out = New-Object System.Collections.Generic.List[string]
+            $hasProf = $false
+            for ($i = 0; $i -lt $cmd.Count; $i++) {
+                if ($cmd[$i] -eq '--profile' -and ($i + 1) -lt $cmd.Count) {
+                    $out.Add('--profile'); $out.Add($ProfileName); $hasProf = $true; $i++
+                } else {
+                    $out.Add($cmd[$i])
+                }
+            }
+            if (-not $hasProf) { $out.Add('--profile'); $out.Add($ProfileName) }
+            $rewritten.Add([PSCustomObject][ordered]@{
+                RoleArn     = $item.RoleArn
+                FeatureName = $item.FeatureName
+                Args        = $out.ToArray()
+            })
+        }
+        return @($rewritten.ToArray())
+    }
+    return @(Get-BGReadReplicaPostRoleArguments -Snapshot $Record -ProfileName $ProfileName)
+}
+
 function global:Export-BGReadReplicaClientReport {
     <#
     .DESCRIPTION
@@ -571,18 +868,31 @@ function global:Export-BGReadReplicaClientReport {
     & $addRow 'Overview' 'Primary DB Instance' "$($Snapshot.PrimaryId) ($($Snapshot.PrimaryEngine) $($Snapshot.PrimaryEngineVersion), region $($Snapshot.PrimaryRegion))"
     & $addRow 'Overview' 'Read Replica ID' $Snapshot.ReplicaId
     & $addRow 'Overview' 'Read Replica ARN' $Snapshot.ReplicaArn
+    if ($c.PSObject.Properties['DbiResourceId'] -and $c.DbiResourceId) { & $addRow 'Overview' 'DBI Resource ID' $c.DbiResourceId }
+    if ($c.PSObject.Properties['EndpointAddress'] -and $c.EndpointAddress) { & $addRow 'Overview' 'Endpoint Address' $c.EndpointAddress }
     & $addRow 'Overview' 'VPC / Region Alignment' $vpcStatus
+    if ($c.PSObject.Properties['CascadingReadReplicas'] -and @($c.CascadingReadReplicas).Count -gt 0) {
+        & $addRow 'Overview' 'Cascading Read Replicas (WARNING)' @($c.CascadingReadReplicas)
+    }
     & $addRow 'Compute & Network' 'DB Instance Class' $c.DBInstanceClass
     & $addRow 'Compute & Network' 'Engine / Version' "$($c.Engine) $($c.EngineVersion)"
     & $addRow 'Compute & Network' 'License Model' $c.LicenseModel
+    if ($c.PSObject.Properties['ReplicaMode'] -and $c.ReplicaMode) { & $addRow 'Compute & Network' 'Replica Mode' $c.ReplicaMode }
     & $addRow 'Compute & Network' 'Availability Zone' $c.AvailabilityZone
+    if ($c.PSObject.Properties['SecondaryAvailabilityZone'] -and $c.SecondaryAvailabilityZone) { & $addRow 'Compute & Network' 'Secondary Availability Zone' $c.SecondaryAvailabilityZone }
     & $addRow 'Compute & Network' 'Multi-AZ' $c.MultiAZ
+    if ($c.PSObject.Properties['ProcessorFeatures'] -and @($c.ProcessorFeatures).Count -gt 0) {
+        $pfTxt = (@($c.ProcessorFeatures | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ', ')
+        & $addRow 'Compute & Network' 'Processor Features' $pfTxt
+    }
     & $addRow 'Compute & Network' 'Publicly Accessible' $c.PubliclyAccessible
     & $addRow 'Compute & Network' 'Port' $c.Port
     & $addRow 'Compute & Network' 'Network Type' $c.NetworkType
     & $addRow 'Compute & Network' 'DB Subnet Group' $c.DBSubnetGroupName
     & $addRow 'Compute & Network' 'VPC ID' $c.VpcId
     & $addRow 'Compute & Network' 'VPC Security Groups' @($c.VpcSecurityGroupIds)
+    if ($c.PSObject.Properties['CustomerOwnedIpEnabled'] -and [bool]$c.CustomerOwnedIpEnabled) { & $addRow 'Compute & Network' 'Customer-Owned IP Enabled' $true }
+    if ($c.PSObject.Properties['CustomIamInstanceProfile'] -and $c.CustomIamInstanceProfile) { & $addRow 'Compute & Network' 'Custom IAM Instance Profile' $c.CustomIamInstanceProfile }
     & $addRow 'Storage & Encryption' 'Storage Type' $c.StorageType
     & $addRow 'Storage & Encryption' 'Allocated Storage (GiB)' $c.AllocatedStorage
     & $addRow 'Storage & Encryption' 'Max Allocated Storage (GiB)' $c.MaxAllocatedStorage
@@ -592,21 +902,57 @@ function global:Export-BGReadReplicaClientReport {
     & $addRow 'Storage & Encryption' 'KMS Key ID' $c.KmsKeyId
     & $addRow 'Storage & Encryption' 'Dedicated Log Volume' $c.DedicatedLogVolume
     & $addRow 'Groups & Security' 'DB Parameter Group' $c.DBParameterGroupName
+    if ($c.PSObject.Properties['DBParameterGroupApplyStatus'] -and $c.DBParameterGroupApplyStatus) { & $addRow 'Groups & Security' 'Parameter Group Apply Status' $c.DBParameterGroupApplyStatus }
     & $addRow 'Groups & Security' 'Option Group' $c.OptionGroupName
+    if ($c.PSObject.Properties['OptionGroupStatus'] -and $c.OptionGroupStatus) { & $addRow 'Groups & Security' 'Option Group Status' $c.OptionGroupStatus }
     & $addRow 'Groups & Security' 'Deletion Protection' $c.DeletionProtection
     & $addRow 'Groups & Security' 'Auto Minor Version Upgrade' $c.AutoMinorVersionUpgrade
+    if ($c.PSObject.Properties['UpgradeRolloutOrder'] -and $c.UpgradeRolloutOrder) { & $addRow 'Groups & Security' 'Upgrade Rollout Order' $c.UpgradeRolloutOrder }
+    if ($c.PSObject.Properties['EngineLifecycleSupport'] -and $c.EngineLifecycleSupport) { & $addRow 'Groups & Security' 'Engine Lifecycle Support' $c.EngineLifecycleSupport }
     & $addRow 'Groups & Security' 'Copy Tags to Snapshot' $c.CopyTagsToSnapshot
     & $addRow 'Groups & Security' 'IAM DB Authentication' $c.IAMDatabaseAuthenticationEnabled
     & $addRow 'Groups & Security' 'CA Certificate' $c.CACertificateIdentifier
+    if ($c.PSObject.Properties['AssociatedRoles'] -and @($c.AssociatedRoles).Count -gt 0) {
+        $arTxt = (@($c.AssociatedRoles | ForEach-Object {
+            $lbl = [string]$_.RoleArn
+            if ($_.FeatureName) { $lbl = "$($_.FeatureName): $lbl" }
+            if ($_.Status) { $lbl = "$lbl [$($_.Status)]" }
+            $lbl
+        }) -join '; ')
+        & $addRow 'Groups & Security' 'Associated IAM Roles' $arTxt
+    }
+    if ($c.PSObject.Properties['DomainMemberships'] -and @($c.DomainMemberships).Count -gt 0) {
+        $dmTxt = (@($c.DomainMemberships | ForEach-Object {
+            $parts = @()
+            if ($_.Domain) { $parts += "Domain=$($_.Domain)" }
+            if ($_.FQDN) { $parts += "FQDN=$($_.FQDN)" }
+            if ($_.IAMRoleName) { $parts += "Role=$($_.IAMRoleName)" }
+            if ($_.Status) { $parts += "Status=$($_.Status)" }
+            ($parts -join ', ')
+        }) -join '; ')
+        & $addRow 'Groups & Security' 'Active Directory / Domain' $dmTxt
+    }
     & $addRow 'Backup & Maintenance' 'Backup Retention Period (days)' $c.BackupRetentionPeriod
     & $addRow 'Backup & Maintenance' 'Preferred Backup Window' $c.PreferredBackupWindow
+    if ($c.PSObject.Properties['BackupTarget'] -and $c.BackupTarget) { & $addRow 'Backup & Maintenance' 'Backup Target' $c.BackupTarget }
     & $addRow 'Backup & Maintenance' 'Preferred Maintenance Window' $c.PreferredMaintenanceWindow
+    if ($c.PSObject.Properties['PendingModifiedValues'] -and $c.PendingModifiedValues) {
+        $pmTxt = ($c.PendingModifiedValues | ConvertTo-Json -Depth 4 -Compress)
+        & $addRow 'Backup & Maintenance' 'Pending Modified Values (UNAPPLIED)' $pmTxt
+    }
     & $addRow 'Monitoring & Logs' 'Enhanced Monitoring Interval (s)' $c.MonitoringInterval
     & $addRow 'Monitoring & Logs' 'Monitoring Role ARN' $c.MonitoringRoleArn
     & $addRow 'Monitoring & Logs' 'Performance Insights Enabled' $c.PerformanceInsightsEnabled
     & $addRow 'Monitoring & Logs' 'Performance Insights KMS Key' $c.PerformanceInsightsKMSKeyId
     & $addRow 'Monitoring & Logs' 'Performance Insights Retention (days)' $c.PerformanceInsightsRetentionPeriod
+    if ($c.PSObject.Properties['DatabaseInsightsMode'] -and $c.DatabaseInsightsMode) { & $addRow 'Monitoring & Logs' 'Database Insights Mode' $c.DatabaseInsightsMode }
     & $addRow 'Monitoring & Logs' 'CloudWatch Log Exports' @($c.EnabledCloudwatchLogsExports)
+    if ($Snapshot.PSObject.Properties['ExternalDependencies'] -and $Snapshot.ExternalDependencies) {
+        $cwAlarms = @($Snapshot.ExternalDependencies.CloudWatchAlarms | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        $evSubs = @($Snapshot.ExternalDependencies.EventSubscriptions | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        if ($cwAlarms.Count -gt 0) { & $addRow 'External Dependencies' 'CloudWatch Alarms' $cwAlarms }
+        if ($evSubs.Count -gt 0) { & $addRow 'External Dependencies' 'RDS Event Subscriptions' $evSubs }
+    }
     if (@($c.Tags).Count -gt 0) {
         foreach ($t in @($c.Tags)) { & $addRow 'Tags' ([string]$t.Key) ([string]$t.Value) }
     } else {
@@ -616,6 +962,8 @@ function global:Export-BGReadReplicaClientReport {
     $createCmd = Format-AwsCommand -Arguments (Get-BGReadReplicaCreateArguments -Snapshot $Snapshot)
     $modifyArgs = @(Get-BGReadReplicaPostModifyArguments -Snapshot $Snapshot)
     $modifyCmd = if ($modifyArgs.Count -gt 0) { Format-AwsCommand -Arguments $modifyArgs } else { '' }
+    $roleArgSets = @(Get-BGReadReplicaPostRoleArguments -Snapshot $Snapshot)
+    $roleCmds = @($roleArgSets | ForEach-Object { Format-AwsCommand -Arguments $_.Args })
 
     $md = New-Object System.Collections.Generic.List[string]
     $md.Add("# Read Replica Configuration Report: $($Snapshot.ReplicaId)")
@@ -642,6 +990,14 @@ function global:Export-BGReadReplicaClientReport {
         $md.Add('')
         $md.Add('```bash')
         $md.Add($modifyCmd)
+        $md.Add('```')
+    }
+    if ($roleCmds.Count -gt 0) {
+        $md.Add('')
+        $md.Add('### Post-Create IAM Roles (once replica is `available`)')
+        $md.Add('')
+        $md.Add('```bash')
+        foreach ($rc in $roleCmds) { $md.Add($rc) }
         $md.Add('```')
     }
     Write-AtomicTextFile -Path $mdPath -Text (($md -join "`r`n") + "`r`n")

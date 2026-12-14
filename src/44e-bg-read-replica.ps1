@@ -73,15 +73,31 @@ function global:Invoke-BGCreateReadReplicaPreStep {
     }
 
     $rawRefs = @()
+    $clusterReplicaRefs = @()
     if (-not $Plan.IsAurora) {
         if ($SourceInstance.PSObject.Properties['ReadReplicaDBInstanceIdentifiers'] -and $SourceInstance.ReadReplicaDBInstanceIdentifiers) {
             $rawRefs += @($SourceInstance.ReadReplicaDBInstanceIdentifiers | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
         }
+        if ($SourceInstance.PSObject.Properties['ReadReplicaDBClusterIdentifiers'] -and $SourceInstance.ReadReplicaDBClusterIdentifiers) {
+            $clusterReplicaRefs += @($SourceInstance.ReadReplicaDBClusterIdentifiers | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        }
     }
-    if ($rawRefs.Count -eq 0) {
+    if ($rawRefs.Count -eq 0 -and $clusterReplicaRefs.Count -eq 0) {
         if ($existingSaved.Count -gt 0) {
             $ids = (@($existingSaved | ForEach-Object { [string]$_.ReplicaId }) -join ', ')
             Write-Host "Found saved pre-BG Read Replica backup(s) for '$($Plan.SourceId)': $ids (will be linked to this BG deployment)." -ForegroundColor Cyan
+        }
+        return [PSCustomObject]@{ Action = 'Continue'; StatePaths = $linkedPaths.ToArray(); RefreshedSource = $SourceInstance }
+    }
+    if ($rawRefs.Count -eq 0 -and $clusterReplicaRefs.Count -gt 0) {
+        Show-Header
+        Write-Host "=== AURORA READ REPLICA CLUSTER(S) DETECTED ON '$($Plan.SourceId)' ===" -ForegroundColor Red
+        Write-Host ("ReadReplicaDBClusterIdentifiers: " + ($clusterReplicaRefs -join ', ')) -ForegroundColor Yellow
+        Write-Host "AWS Blue/Green deployments may reject primaries with attached Aurora Read Replica clusters." -ForegroundColor Yellow
+        Write-Host "These are DB clusters (not standalone DB instances) and must be handled/removed as clusters before Blue/Green." -ForegroundColor Gray
+        $goCl = "$(Read-Host 'Continue Blue/Green creation anyway? (y/N)')".Trim()
+        if ($goCl -notmatch '^(?i)(y|yes)$') {
+            return [PSCustomObject]@{ Action = 'Cancel'; StatePaths = @(); RefreshedSource = $SourceInstance }
         }
         return [PSCustomObject]@{ Action = 'Continue'; StatePaths = $linkedPaths.ToArray(); RefreshedSource = $SourceInstance }
     }
@@ -101,13 +117,28 @@ function global:Invoke-BGCreateReadReplicaPreStep {
 
     $fetched = New-Object System.Collections.Generic.List[object]
     $hasDiffVpcOrCross = $false
+    if ($clusterReplicaRefs.Count -gt 0) {
+        Write-Host ("WARNING: Primary also has Aurora Read Replica cluster(s) (ReadReplicaDBClusterIdentifiers): " + ($clusterReplicaRefs -join ', ')) -ForegroundColor Red
+        Write-Host "         Cluster replicas are NOT deleted automatically; remove them separately if needed." -ForegroundColor Yellow
+    }
     $parsedRefs = @($rawRefs | ForEach-Object { Resolve-BGReadReplicaRef -Ref ([string]$_) -PrimaryRegion $primaryRegion })
     $rrSpecs = New-Object System.Collections.Generic.List[object]
+    $seenRegions = @{}
     for ($idx = 0; $idx -lt $parsedRefs.Count; $idx++) {
         $pr = $parsedRefs[$idx]
         $dArgs = @('rds', 'describe-db-instances', '--db-instance-identifier', $pr.ReplicaId, '--profile', $global:AWSProfile)
         if ($pr.Region) { $dArgs += @('--region', $pr.Region) }
         $rrSpecs.Add(@{ Key = "rr$idx"; Args = $dArgs })
+        $regKey = if ($pr.Region) { [string]$pr.Region } else { '__default__' }
+        if (-not $seenRegions.ContainsKey($regKey)) {
+            $seenRegions[$regKey] = $true
+            $cwArgs = @('cloudwatch', 'describe-alarms', '--profile', $global:AWSProfile)
+            if ($pr.Region) { $cwArgs += @('--region', $pr.Region) }
+            $rrSpecs.Add(@{ Key = "cw_$regKey"; Args = $cwArgs })
+            $evArgs = @('rds', 'describe-event-subscriptions', '--profile', $global:AWSProfile)
+            if ($pr.Region) { $evArgs += @('--region', $pr.Region) }
+            $rrSpecs.Add(@{ Key = "ev_$regKey"; Args = $evArgs })
+        }
     }
     $rrResMap = Invoke-ParallelAwsRead -Specs $rrSpecs.ToArray() -ThrottleLimit 6
     for ($idx = 0; $idx -lt $parsedRefs.Count; $idx++) {
@@ -138,7 +169,44 @@ function global:Invoke-BGCreateReadReplicaPreStep {
                 Write-Log "Could not read tags for Read Replica '$($parsed.ReplicaId)': $_" -NoConsole
             }
         }
-        $snap = Get-BGReadReplicaConfigSnapshot -ReplicaInstance $rrInst -PrimaryInstance $SourceInstance -Tags $rrTags -PrimaryRegion $primaryRegion -ReplicaRegion $parsed.Region
+
+        $regKey = if ($parsed.Region) { [string]$parsed.Region } else { '__default__' }
+        $extraInfo = $null
+        $matchedAlarms = @()
+        $matchedSubs = @()
+        $cwRes = $rrResMap["cw_$regKey"]
+        if ($cwRes -and $cwRes.Ok -and $cwRes.Data -and $cwRes.Data.PSObject.Properties['MetricAlarms'] -and $cwRes.Data.MetricAlarms) {
+            foreach ($al in @($cwRes.Data.MetricAlarms)) {
+                if (-not $al -or -not $al.PSObject.Properties['Dimensions'] -or -not $al.Dimensions) { continue }
+                $hit = @($al.Dimensions | Where-Object { $_ -and [string]$_.Name -eq 'DBInstanceIdentifier' -and [string]$_.Value -ieq [string]$parsed.ReplicaId })
+                if ($hit.Count -gt 0 -and $al.AlarmName) { $matchedAlarms += [string]$al.AlarmName }
+            }
+        } elseif ($cwRes -and -not $cwRes.Ok) {
+            Write-Log "Could not read CloudWatch alarms in region '$regKey' for Read Replica '$($parsed.ReplicaId)': $($cwRes.Error)" -NoConsole
+        }
+        $evRes = $rrResMap["ev_$regKey"]
+        if ($evRes -and $evRes.Ok -and $evRes.Data -and $evRes.Data.PSObject.Properties['EventSubscriptionsList'] -and $evRes.Data.EventSubscriptionsList) {
+            foreach ($sub in @($evRes.Data.EventSubscriptionsList)) {
+                if (-not $sub) { continue }
+                $srcType = if ($sub.PSObject.Properties['SourceType']) { [string]$sub.SourceType } else { '' }
+                if ($srcType -and $srcType -ine 'db-instance') { continue }
+                $srcIds = if ($sub.PSObject.Properties['SourceIdsList'] -and $sub.SourceIdsList) { @($sub.SourceIdsList | ForEach-Object { [string]$_ }) } else { @() }
+                if ($srcIds.Count -eq 0 -or ($srcIds -contains [string]$parsed.ReplicaId)) {
+                    $subName = if ($sub.PSObject.Properties['CustSubscriptionId'] -and $sub.CustSubscriptionId) { [string]$sub.CustSubscriptionId } else { [string]$sub.EventSubscriptionArn }
+                    if ($subName) { $matchedSubs += $subName }
+                }
+            }
+        } elseif ($evRes -and -not $evRes.Ok) {
+            Write-Log "Could not read RDS event subscriptions in region '$regKey' for Read Replica '$($parsed.ReplicaId)': $($evRes.Error)" -NoConsole
+        }
+        if (($cwRes -and $cwRes.Ok) -or ($evRes -and $evRes.Ok)) {
+            $extraInfo = @{
+                CloudWatchAlarms   = @($matchedAlarms | Sort-Object -Unique)
+                EventSubscriptions = @($matchedSubs | Sort-Object -Unique)
+            }
+        }
+
+        $snap = Get-BGReadReplicaConfigSnapshot -ReplicaInstance $rrInst -PrimaryInstance $SourceInstance -Tags $rrTags -PrimaryRegion $primaryRegion -ReplicaRegion $parsed.Region -ExtraInfo $extraInfo
         if ($snap.IsCrossRegion -or -not $snap.SameVpc) { $hasDiffVpcOrCross = $true }
         $fetched.Add([PSCustomObject]@{ Ref = $parsed; Instance = $rrInst; Snapshot = $snap })
 
@@ -147,6 +215,22 @@ function global:Invoke-BGCreateReadReplicaPreStep {
                    else { "DIFFERENT VPC ($($snap.ReplicaVpcId) != primary $primaryVpc)" }
         $vpcColor = if ($snap.IsCrossRegion -or -not $snap.SameVpc) { 'Red' } else { 'Yellow' }
         Write-Host ("  - {0} | {1} | status: {2} | DelProt: {3} | {4}" -f $snap.ReplicaId, $snap.Config.DBInstanceClass, [string]$rrInst.DBInstanceStatus, $(if ($snap.Config.DeletionProtection) { 'ON' } else { 'off' }), $vpcNote) -ForegroundColor $vpcColor
+        if ($snap.Config.PSObject.Properties['CascadingReadReplicas'] -and @($snap.Config.CascadingReadReplicas).Count -gt 0) {
+            Write-Host ("    WARNING: CASCADING Read Replica(s) attached to '{0}': {1}" -f $snap.ReplicaId, (@($snap.Config.CascadingReadReplicas) -join ', ')) -ForegroundColor Red
+        }
+        if ($snap.Config.PSObject.Properties['PendingModifiedValues'] -and $snap.Config.PendingModifiedValues) {
+            Write-Host ("    WARNING: Unapplied PendingModifiedValues on '{0}': {1}" -f $snap.ReplicaId, ($snap.Config.PendingModifiedValues | ConvertTo-Json -Depth 4 -Compress)) -ForegroundColor Yellow
+        }
+        if ($snap.Config.PSObject.Properties['DBParameterGroupApplyStatus'] -and $snap.Config.DBParameterGroupApplyStatus -and ($snap.Config.DBParameterGroupApplyStatus -ine 'in-sync')) {
+            Write-Host ("    Note: Parameter Group '{0}' status is '{1}' (not in-sync)" -f $snap.Config.DBParameterGroupName, $snap.Config.DBParameterGroupApplyStatus) -ForegroundColor Yellow
+        }
+        if ($snap.Config.PSObject.Properties['AssociatedRoles'] -and @($snap.Config.AssociatedRoles).Count -gt 0) {
+            Write-Host ("    Note: {0} IAM role(s) attached (will be saved & re-attached post-create)" -f @($snap.Config.AssociatedRoles).Count) -ForegroundColor Cyan
+        }
+        if ($snap.Config.PSObject.Properties['DomainMemberships'] -and @($snap.Config.DomainMemberships).Count -gt 0) {
+            $dmNames = (@($snap.Config.DomainMemberships | ForEach-Object { if ($_.Domain) { $_.Domain } else { $_.FQDN } }) -join ', ')
+            Write-Host ("    Note: Active Directory domain membership: {0}" -f $dmNames) -ForegroundColor Cyan
+        }
     }
     Write-Host ""
 
@@ -473,8 +557,10 @@ function global:Invoke-BGReadReplicaRecreate {
         PrimaryVpcId         = $primaryVpcNow
         ReplicaVpcId         = $replicaVpcNow
     }
+    $primaryAllocNow = if ($primaryInst.PSObject.Properties['AllocatedStorage'] -and $primaryInst.AllocatedStorage) { [int]$primaryInst.AllocatedStorage } else { 0 }
     $createArgs = @(Get-BGReadReplicaCreateArguments -Snapshot $Record @createOpts)
-    $postModArgs = @(Get-BGReadReplicaPostModifyArguments -Snapshot $Record -ProfileName $global:AWSProfile -TargetParameterGroup $targetPg -OmitParameterGroup:$omitPg -PrimaryParameterGroup $primaryPg)
+    $postModArgs = @(Get-BGReadReplicaPostModifyArguments -Snapshot $Record -ProfileName $global:AWSProfile -TargetParameterGroup $targetPg -OmitParameterGroup:$omitPg -PrimaryParameterGroup $primaryPg -PrimaryAllocatedStorage $primaryAllocNow)
+    $postRoleArgs = @(Get-BGReadReplicaPostRoleArguments -Snapshot $Record -ProfileName $global:AWSProfile)
 
     $pgCreateSupported = Test-BGReadReplicaCreateSupportsParameterGroup -Engine ([string]$c.Engine) -IsCrossRegion ([bool]$Record.IsCrossRegion)
     $pgDisplay = if ([string]::IsNullOrWhiteSpace($targetPg)) {
@@ -504,6 +590,9 @@ function global:Invoke-BGReadReplicaRecreate {
     if ($postModArgs.Count -gt 0) {
         Show-RdsPlannedCommand -Arguments $postModArgs -Label 'Follow-up modify command (after replica is available)'
     }
+    foreach ($rCmd in $postRoleArgs) {
+        Show-RdsPlannedCommand -Arguments $rCmd.Args -Label 'Follow-up IAM role attachment (after replica is available)'
+    }
     if (-not (Confirm-CriticalAction -Action 'CREATE' -Resources @($rrId))) {
         Write-Host "Cancelled." -ForegroundColor Yellow
         return $false
@@ -524,11 +613,13 @@ function global:Invoke-BGReadReplicaRecreate {
 
     Clear-InstanceCache
     $Record.RecreatedAtUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    $hasPostMod = ($postModArgs.Count -gt 0)
+    $hasPostMod = ($postModArgs.Count -gt 0 -or $postRoleArgs.Count -gt 0)
     $Record.Status = if ($hasPostMod) { 'AWAITING_POST_MODIFY' } else { 'COMPLETED' }
     $Record.PostModifyPending = $hasPostMod
     if ($Record.PSObject.Properties['PostModifyArgs']) { $Record.PostModifyArgs = @($postModArgs) }
     else { $Record | Add-Member -NotePropertyName 'PostModifyArgs' -NotePropertyValue @($postModArgs) -Force }
+    if ($Record.PSObject.Properties['PostRoleArgs']) { $Record.PostRoleArgs = @($postRoleArgs) }
+    else { $Record | Add-Member -NotePropertyName 'PostRoleArgs' -NotePropertyValue @($postRoleArgs) -Force }
     if ($Record.StatePath) { Save-BGReadReplicaRecord -Record $Record -Path $Record.StatePath | Out-Null }
     $script:HeaderNotifyCache = $null
 
@@ -553,8 +644,13 @@ function global:Invoke-BGReadReplicaRecreate {
 
     if ($hasPostMod) {
         Write-Host ""
-        Write-Host "Post-create config saved for '$rrId' (maintenance window / backups / CA cert / PG):" -ForegroundColor Yellow
-        Write-Host ("  " + (Format-AwsCommand -Arguments $postModArgs)) -ForegroundColor DarkGray
+        Write-Host "Post-create config saved for '$rrId' (maintenance window / backups / CA cert / PG / storage / IAM roles):" -ForegroundColor Yellow
+        if ($postModArgs.Count -gt 0) {
+            Write-Host ("  " + (Format-AwsCommand -Arguments $postModArgs)) -ForegroundColor DarkGray
+        }
+        foreach ($rCmd in $postRoleArgs) {
+            Write-Host ("  " + (Format-AwsCommand -Arguments $rCmd.Args)) -ForegroundColor DarkGray
+        }
         Write-Host "  [W] Wait until '$rrId' is 'available' and run this command automatically (ESC cancels wait) [DEFAULT]" -ForegroundColor Cyan
         Write-Host "  [M] Return to menu now - run it later via 'Recreate Saved Read Replica'" -ForegroundColor White
         $pmChoice = "$(Read-Host 'Choice [W/M] (Enter = W)')".Trim().ToUpper()
@@ -660,14 +756,20 @@ function global:Invoke-BGReadReplicaApplyPostModify {
     $rrId = [string]$Record.ReplicaId
     $rrReg = if ($Record.ReplicaRegion) { [string]$Record.ReplicaRegion } elseif ($Record.PrimaryRegion) { [string]$Record.PrimaryRegion } else { try { Get-EffectiveRegion } catch { [string]$global:AWSRegion } }
     $modArgs = @(Get-BGReadReplicaPendingModifyArgs -Record $Record -ProfileName $global:AWSProfile)
-    if ($modArgs.Count -eq 0) {
+    $roleArgSets = @(Get-BGReadReplicaPendingRoleArgs -Record $Record -ProfileName $global:AWSProfile)
+    if ($modArgs.Count -eq 0 -and $roleArgSets.Count -eq 0) {
         Write-Host "No awaiting post-create commands for '$rrId'." -ForegroundColor Yellow
         return $false
     }
 
     Write-Host ""
     Write-Host "=== COMPLETE READ REPLICA CONFIG: $rrId ===" -ForegroundColor Cyan
-    Write-Host "  Command: $(Format-AwsCommand -Arguments $modArgs)" -ForegroundColor White
+    if ($modArgs.Count -gt 0) {
+        Write-Host "  Command: $(Format-AwsCommand -Arguments $modArgs)" -ForegroundColor White
+    }
+    foreach ($rCmd in $roleArgSets) {
+        Write-Host "  IAM Role: $(Format-AwsCommand -Arguments $rCmd.Args)" -ForegroundColor White
+    }
 
     $liveStatus = Get-BGReadReplicaLiveStatus -ReplicaId $rrId -Region $rrReg
     if ($liveStatus -eq 'not found') {
@@ -687,16 +789,42 @@ function global:Invoke-BGReadReplicaApplyPostModify {
         Write-Host "  Status : available [READY]" -ForegroundColor Green
     }
 
-    Show-RdsPlannedCommand -Arguments $modArgs -Label 'Apply Read Replica config'
+    if ($modArgs.Count -gt 0) {
+        Show-RdsPlannedCommand -Arguments $modArgs -Label 'Apply Read Replica config'
+    }
+    foreach ($rCmd in $roleArgSets) {
+        Show-RdsPlannedCommand -Arguments $rCmd.Args -Label 'Attach IAM role to Read Replica'
+    }
     if (-not (Confirm-CriticalAction -Action 'MODIFY' -Resources @($rrId))) {
         Write-Host "Cancelled. Command remains saved." -ForegroundColor Yellow
         return $false
     }
 
+    $remainingRoles = New-Object System.Collections.Generic.List[object]
+    $modSucceeded = ($modArgs.Count -eq 0)
     try {
-        Write-Host "Applying saved configuration to '$rrId'..." -ForegroundColor Green
-        Invoke-AwsJson -Arguments $modArgs | Out-Null
+        if ($modArgs.Count -gt 0) {
+            Write-Host "Applying saved configuration to '$rrId'..." -ForegroundColor Green
+            Invoke-AwsJson -Arguments $modArgs | Out-Null
+            $modSucceeded = $true
+        }
+        for ($ri = 0; $ri -lt $roleArgSets.Count; $ri++) {
+            $rCmd = $roleArgSets[$ri]
+            try {
+                Write-Host "Attaching saved IAM role to '$rrId'..." -ForegroundColor Green
+                Invoke-AwsJson -Arguments $rCmd.Args | Out-Null
+            } catch {
+                for ($rj = $ri; $rj -lt $roleArgSets.Count; $rj++) { $remainingRoles.Add($roleArgSets[$rj]) }
+                throw
+            }
+        }
     } catch {
+        if (-not $global:DryRun -and $modSucceeded -and $remainingRoles.Count -gt 0) {
+            if ($Record.PSObject.Properties['PostModifyArgs']) { $Record.PostModifyArgs = @() }
+            if ($Record.PSObject.Properties['PostRoleArgs']) { $Record.PostRoleArgs = @($remainingRoles.ToArray()) }
+            else { $Record | Add-Member -NotePropertyName 'PostRoleArgs' -NotePropertyValue @($remainingRoles.ToArray()) -Force }
+            if ($Record.StatePath) { Save-BGReadReplicaRecord -Record $Record -Path $Record.StatePath | Out-Null }
+        }
         Write-Log "Failed applying post-create config to '$rrId' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
         Write-Host "Command remains saved - retry once '$rrId' is ready." -ForegroundColor Yellow
         return $false
@@ -710,6 +838,8 @@ function global:Invoke-BGReadReplicaApplyPostModify {
     Clear-InstanceCache
     $Record.Status = 'COMPLETED'
     $Record.PostModifyPending = $false
+    if ($Record.PSObject.Properties['PostModifyArgs']) { $Record.PostModifyArgs = @() }
+    if ($Record.PSObject.Properties['PostRoleArgs']) { $Record.PostRoleArgs = @() }
     $doneUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     if ($Record.PSObject.Properties['PostModifyCompletedAtUtc']) { $Record.PostModifyCompletedAtUtc = $doneUtc }
     else { $Record | Add-Member -NotePropertyName 'PostModifyCompletedAtUtc' -NotePropertyValue $doneUtc -Force }
@@ -764,7 +894,8 @@ function global:Invoke-BGReadReplicaRecreate-Interactive {
         $opts = @()
         foreach ($rec in $records) {
             $recPendingMod = @(Get-BGReadReplicaPendingModifyArgs -Record $rec -ProfileName $global:AWSProfile)
-            $tag = if ($recPendingMod.Count -gt 0) {
+            $recPendingRoles = @(Get-BGReadReplicaPendingRoleArgs -Record $rec -ProfileName $global:AWSProfile)
+            $tag = if ($recPendingMod.Count -gt 0 -or $recPendingRoles.Count -gt 0) {
                 '[AWAITING CONFIG]'
             } else {
                 switch ([string]$rec.Status) {
@@ -801,7 +932,8 @@ function global:Invoke-BGReadReplicaRecreate-Interactive {
             }
 
             $pendingMod = @(Get-BGReadReplicaPendingModifyArgs -Record $sel -ProfileName $global:AWSProfile)
-            $hasAwait = ($pendingMod.Count -gt 0)
+            $pendingRoles = @(Get-BGReadReplicaPendingRoleArgs -Record $sel -ProfileName $global:AWSProfile)
+            $hasAwait = ($pendingMod.Count -gt 0 -or $pendingRoles.Count -gt 0)
             $selReg = if ($sel.ReplicaRegion) { [string]$sel.ReplicaRegion } elseif ($sel.PrimaryRegion) { [string]$sel.PrimaryRegion } else { try { Get-EffectiveRegion } catch { [string]$global:AWSRegion } }
             $liveSt = Get-BGReadReplicaLiveStatus -ReplicaId ([string]$sel.ReplicaId) -Region $selReg
 
@@ -844,8 +976,11 @@ function global:Invoke-BGReadReplicaRecreate-Interactive {
                     Write-Host "Parameter Group  : $($sel.Config.DBParameterGroupName)" -ForegroundColor White
                     Write-Host "DeletionProtect  : $($sel.Config.DeletionProtection)" -ForegroundColor White
                     Write-Host "Tags             : $(@($sel.Config.Tags).Count)" -ForegroundColor White
-                    if ($hasAwait) {
+                    if ($pendingMod.Count -gt 0) {
                         Write-Host "Pending Modify   : $(Format-AwsCommand -Arguments $pendingMod)" -ForegroundColor Cyan
+                    }
+                    foreach ($rCmd in $pendingRoles) {
+                        Write-Host "Pending IAM Role : $(Format-AwsCommand -Arguments $rCmd.Args)" -ForegroundColor Cyan
                     }
                     Write-Host "Client Report MD : $($sel.ReportMdPath)" -ForegroundColor Green
                     Write-Host "Client Report HT : $($sel.ReportHtmlPath)" -ForegroundColor Green
