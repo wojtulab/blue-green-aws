@@ -201,7 +201,6 @@ function Remove-BGSwMember {
         [string]$FinalSnapshotId,
         [string]$DeleteDeploymentId,
         [string]$DeploymentStatus = 'SWITCHOVER_COMPLETED',
-        [switch]$StartIfStoppedProtected,
         $Details = $null
     )
     $isCluster = ($Type -eq 'cluster')
@@ -218,12 +217,6 @@ function Remove-BGSwMember {
         return $out
     }
     if ($d.Status -eq 'deleting') { $out.Ok = $true; $out.Message = "'$Id' is already being deleted."; return $out }
-    $needsStart = ($d.DeletionProtection -and ($d.Status -eq 'stopped' -or ($StartIfStoppedProtected -and $d.Status -eq 'starting')))
-    if ($needsStart -and -not $StartIfStoppedProtected) {
-        # DBA-13: RDS does not change protection of a stopped database. Never started without explicit opt-in.
-        $out.Message = "'$Id' is stopped with deletion protection ON. Start it (start-db-$(if ($isCluster) { 'cluster' } else { 'instance' })), wait until it is available, then delete again - nothing deleted."
-        return $out
-    }
 
     $modVerb = if ($isCluster) { 'modify-db-cluster' } else { 'modify-db-instance' }
     $idFlag = if ($isCluster) { '--db-cluster-identifier' } else { '--db-instance-identifier' }
@@ -245,10 +238,7 @@ function Remove-BGSwMember {
         }
     }
 
-    # If old Blue is stopped/starting with DeletionProtection ON (and operator approved), start + wait for available first.
-    if (-not $failure -and $needsStart) { $failure = Start-BGSwMemberForUnprotect -Id $Id -Type $Type -CurrentStatus $d.Status }
-
-    # DBA-15: protection is switched off only now, right before the delete, and switched back on if the delete fails.
+    # DBA-15: protection is switched off only now, right before the delete (works on stopped instances too), and switched back on if the delete fails.
     $disabled = $false
     if (-not $failure -and $d.DeletionProtection) {
         Write-Host "  Deletion protection is ON for '$Id' - switching it off for the delete..." -ForegroundColor Cyan
@@ -392,10 +382,8 @@ function Invoke-BGSwDeleteOldBlue {
         [ValidateSet('', 'keep', 'skip')][string]$FinalSnapshot = '',
         [switch]$Confirmed,
         [switch]$AllowProtectionWindowOverride,
-        [switch]$StartStoppedProtected,
         $PrefetchedOldDetails = $null,
-        $PrefetchedProdDetails = $null,
-        [switch]$SkipDeploymentDelete
+        $PrefetchedProdDetails = $null
     )
     $old = $Roles.Other
     $prod = $Roles.Production
@@ -417,14 +405,12 @@ function Invoke-BGSwDeleteOldBlue {
     }
     if (-not $d) { Write-Host "  The old Blue '$($old.Id)' no longer exists - nothing to delete (the deployment resource can be deleted on its own)." -ForegroundColor Yellow; return $false }
     # W-5 check 1: the deployment is read again right before the delete - status and roles must still be the shown ones
-    if (-not $SkipDeploymentDelete) {
-        $fresh = Get-BGSwDeploymentFresh -Identifier $BGDeploymentId -Attempts 2 -DelaySeconds 3
-        if (-not $fresh.Ok) { Write-Host "  REFUSED: the deployment could not be re-read before the delete - nothing deleted." -ForegroundColor Red; return $false }
-        if ($null -ne $fresh.Deployment) {
-            $again = Get-BGSwDeploymentRoles -Deployment $fresh.Deployment
-            if ([string]$again.Status -ne [string]$Roles.Status -or -not $again.SwitchedOver -or $again.Other.Id -ne $old.Id) {
-                Write-Host "  REFUSED: the deployment changed since it was shown (now $($again.Status)) - nothing deleted." -ForegroundColor Red; return $false
-            }
+    $fresh = Get-BGSwDeploymentFresh -Identifier $BGDeploymentId -Attempts 2 -DelaySeconds 3
+    if (-not $fresh.Ok) { Write-Host "  REFUSED: the deployment could not be re-read before the delete - nothing deleted." -ForegroundColor Red; return $false }
+    if ($null -ne $fresh.Deployment) {
+        $again = Get-BGSwDeploymentRoles -Deployment $fresh.Deployment
+        if ([string]$again.Status -ne [string]$Roles.Status -or -not $again.SwitchedOver -or $again.Other.Id -ne $old.Id) {
+            Write-Host "  REFUSED: the deployment changed since it was shown (now $($again.Status)) - nothing deleted." -ForegroundColor Red; return $false
         }
     }
     # W-5 check 2 / BG-5: the old Blue is the production that was saved before the switchover (resource id)
@@ -436,7 +422,6 @@ function Invoke-BGSwDeleteOldBlue {
     if (@($d.Members).Count -gt 0) { Write-Host "  Cluster instances  : $(@($d.Members) -join ', ')" -ForegroundColor Yellow }
     Write-Host "  PRODUCTION         : $($prod.Id) - not touched" -ForegroundColor Green
 
-    $doStart = [bool]$StartStoppedProtected
     if ($d.Status -eq 'stopping') {
         if ($global:DryRun) { Write-Host "  [DRY-RUN] '$($old.Id)' is stopping - a real run waits until it is stopped." -ForegroundColor Magenta }
         else {
@@ -444,10 +429,6 @@ function Invoke-BGSwDeleteOldBlue {
             if (-not (Wait-BGSwResourceStatus -Id $old.Id -Type $old.Type -Status 'stopped' -TimeoutSeconds 1200)) { Write-Host "  Cancelled - '$($old.Id)' is not stopped yet. Nothing deleted." -ForegroundColor Yellow; return $false }
             $d.Status = 'stopped'
         }
-    }
-    if ($d.DeletionProtection -and $d.Status -eq 'stopped') {
-        $doStart = Resolve-BGSwOldBlueDeleteStart -Id $old.Id -Type $old.Type -Confirmed:$Confirmed -StartStoppedProtected:$StartStoppedProtected
-        if (-not $doStart) { return $false }
     }
 
     $window = Get-BGSwProtectionWindow -Arn $d.Arn -TagList $d.TagList -HasTagList:([bool]$d.HasTagList) -BGDeploymentId $BGDeploymentId
@@ -460,8 +441,7 @@ function Invoke-BGSwDeleteOldBlue {
     if (-not $Confirmed -and -not (Confirm-CriticalAction -Action 'DELETE' -Resources @($old.Id) -RequireResourceName)) { Write-Host "  Cancelled - nothing deleted." -ForegroundColor Yellow; return $false }
 
     Write-Host ""
-    $delBgArg = if ($SkipDeploymentDelete) { '' } else { $BGDeploymentId }
-    $r = Remove-BGSwMember -Id $old.Id -Type $old.Type -FinalSnapshotId $choice.SnapshotId -DeleteDeploymentId $delBgArg -DeploymentStatus $Roles.Status -StartIfStoppedProtected:$doStart -Details $d
+    $r = Remove-BGSwMember -Id $old.Id -Type $old.Type -FinalSnapshotId $choice.SnapshotId -DeleteDeploymentId $BGDeploymentId -DeploymentStatus $Roles.Status -Details $d
     $color = if ($r.Ok) { 'Green' } else { 'Red' }
     Write-Host "  $($r.Message)" -ForegroundColor $color
     if (-not $r.Ok -and $r.DeploymentDeleted) {

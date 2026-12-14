@@ -432,72 +432,13 @@
     Read-Host "Press Enter to menu..." | Out-Null
 }
 
-function Resolve-BGSwOldBlueDeleteStart {
-    <#
-    .DESCRIPTION
-    AWS RDS cannot disable Deletion Protection on a stopped database. In interactive single delete,
-    offers to start it briefly (default Yes); in -Confirmed batch delete, honors -StartStoppedProtected.
-    #>
-    param([Parameter(Mandatory = $true)][string]$Id, [string]$Type = 'db', [switch]$Confirmed, [switch]$StartStoppedProtected)
-    if ($Confirmed) {
-        if ($StartStoppedProtected) { return $true }
-        $startCmd = if ($Type -eq 'cluster') { 'start-db-cluster' } else { 'start-db-instance' }
-        Write-Host "  Cannot delete '$Id': database is 'stopped' with Deletion Protection ON (start declined; use $startCmd)." -ForegroundColor Red
-        return $false
-    }
-    Write-Host "  NOTE: '$Id' is 'stopped' with Deletion Protection ON." -ForegroundColor Yellow
-    Write-Host "  AWS RDS cannot disable Deletion Protection while stopped - it must be started briefly first," -ForegroundColor Yellow
-    Write-Host "  then Deletion Protection will be turned off and the database deleted." -ForegroundColor Yellow
-    if (-not (Read-InstOpsYesNo -Prompt "  Start '$Id' briefly so Deletion Protection can be disabled and it can be deleted? [Y/n]" -Default $true)) {
-        Write-Host "  Cancelled - '$Id' stays stopped with Deletion Protection ON. Nothing deleted." -ForegroundColor Yellow
-        return $false
-    }
-    return $true
-}
-
-function Start-BGSwMemberForUnprotect {
-    <#
-    .DESCRIPTION
-    Starts a stopped DB instance / Aurora cluster so AWS allows --no-deletion-protection, then waits
-    until it reaches 'available' (ESC cancels safely). Returns $null on success, else failure reason.
-    #>
-    param([Parameter(Mandatory = $true)][string]$Id, [string]$Type = 'db', [string]$CurrentStatus = 'stopped')
-    $isCluster = ($Type -eq 'cluster')
-    $startVerb = if ($isCluster) { 'start-db-cluster' } else { 'start-db-instance' }
-    $idFlag = if ($isCluster) { '--db-cluster-identifier' } else { '--db-instance-identifier' }
-    if ($CurrentStatus -ne 'starting') {
-        Write-Host "  Starting '$Id' briefly so Deletion Protection can be disabled..." -ForegroundColor Cyan
-        try {
-            Invoke-AWS-WithRetry -Arguments @('rds', $startVerb, $idFlag, $Id, '--profile', $global:AWSProfile) | Out-Null
-        } catch {
-            $kind = Get-AwsErrorKind $_
-            # If already starting / available, check state before giving up
-            $chk = try { Get-BGSwResourceDetails -Id $Id -Type $Type } catch { $null }
-            if ($chk -and $chk.Status -eq 'available') { return $null }
-            if (-not ($chk -and $chk.Status -eq 'starting')) {
-                return "could not start '$Id' to disable deletion protection ($kind): $($_.Exception.Message)"
-            }
-        }
-    }
-    if ($global:DryRun) {
-        Write-Host "  [DRY-RUN] Would wait for '$Id' to become 'available' before disabling Deletion Protection." -ForegroundColor Magenta
-        return $null
-    }
-    Write-Host "  Waiting for '$Id' to reach 'available' (up to 20 min, ESC = cancel without deleting)..." -ForegroundColor Cyan
-    if (-not (Wait-BGSwResourceStatus -Id $Id -Type $Type -Status 'available' -TimeoutSeconds 1200)) {
-        return "'$Id' did not become 'available' in time (or wait was cancelled), so deletion protection was not touched and it was not deleted"
-    }
-    return $null
-}
-
 function Invoke-BGSwDeleteBatch {
     <#
     .DESCRIPTION
     'Delete Blue/Green Deployment' with more than one deployment ticked: fresh roles for each (fetched in parallel),
     ONE action for all (resource only / old Blue / green), deployments the action does not fit are left alone and
-    listed, explicit batch prompt for old Blues inside/unknown 24 h protection window or stopped with Deletion
-    Protection ON (started concurrently in AWS after BG resource removal), ONE final snapshot choice, summary and
-    ONE typed confirmation ("DELETE <n>"), then the single-delete functions with -Confirmed.
+    listed, explicit batch prompt for old Blues inside/unknown 24 h protection window, ONE final snapshot choice,
+    summary and ONE typed confirmation ("DELETE <n>"), then the single-delete functions with -Confirmed.
     #>
     param([Parameter(Mandatory = $true)][object[]]$Deployments)
     Show-Header
@@ -528,7 +469,7 @@ function Invoke-BGSwDeleteBatch {
         if ($null -eq $dep) { $skipped.Add("$name - no longer exists"); continue }
         $roles = Get-BGSwDeploymentRoles -Deployment $dep
         if (@('SWITCHOVER_IN_PROGRESS', 'DELETING') -contains [string]$roles.Status) { $skipped.Add("$name - $($roles.Status), nothing can be deleted now"); continue }
-        $rows.Add([PSCustomObject]@{ Id = $id; Name = $name; Bg = $dep; Roles = $roles; Target = $null; Type = $null; Details = $null; ProdDetails = $null; Window = $null; NeedsStart = $false })
+        $rows.Add([PSCustomObject]@{ Id = $id; Name = $name; Bg = $dep; Roles = $roles; Target = $null; Type = $null; Details = $null; ProdDetails = $null; Window = $null })
     }
 
     $acts = @(
@@ -574,7 +515,6 @@ function Invoke-BGSwDeleteBatch {
             $x.Details = $d
             if ($detMap["prod:$($x.Id)"] -and $detMap["prod:$($x.Id)"].Ok) { $x.ProdDetails = $detMap["prod:$($x.Id)"].Details }
             $x.Window = Get-BGSwProtectionWindow -Arn $d.Arn -TagList $d.TagList -HasTagList:([bool]$d.HasTagList) -BGDeploymentId $x.Id
-            $x.NeedsStart = [bool]($d.DeletionProtection -and $d.Status -eq 'stopped')
             $x.Target = [string]$other.Id
             $x.Type = [string]$other.Type
         } elseif ($action -eq 'green') {
@@ -585,7 +525,6 @@ function Invoke-BGSwDeleteBatch {
     }
 
     $allowWindowOverride = $false
-    $allowStartStopped = $false
     if ($action -eq 'oldblue' -and $todo.Count -gt 0) {
         $protItems = @($todo | Where-Object { $_.Window -and $_.Window.Protected })
         if ($protItems.Count -gt 0) {
@@ -608,22 +547,6 @@ function Invoke-BGSwDeleteBatch {
                 $todo = $kept
             }
         }
-        $startItems = @($todo | Where-Object { $_.NeedsStart })
-        if ($startItems.Count -gt 0) {
-            Write-Host ""
-            Write-Host "STOPPED + DELETION PROTECTION ON: $($startItems.Count) old Blue(s) ($((@($startItems | ForEach-Object { $_.Target }) -join ', ')))." -ForegroundColor Yellow
-            Write-Host "AWS RDS cannot disable Deletion Protection on a stopped database - they must be started briefly first." -ForegroundColor Yellow
-            if ($startItems.Count -gt 1) { Write-Host "In batch delete, all $($startItems.Count) will be started concurrently after removing their Blue/Green resources." -ForegroundColor Cyan }
-            $allowStartStopped = Read-InstOpsYesNo -Prompt "Start these $($startItems.Count) stopped old Blue(s) briefly to disable Deletion Protection and delete them? [Y/n]" -Default $true
-            if (-not $allowStartStopped) {
-                $kept2 = [System.Collections.Generic.List[object]]::new()
-                foreach ($x in $todo) {
-                    if ($x.NeedsStart) { $skipped.Add("$($x.Name) - old Blue '$($x.Target)' is stopped with deletion protection ON (start declined)") }
-                    else { $kept2.Add($x) }
-                }
-                $todo = $kept2
-            }
-        }
     }
 
     $snap = ''
@@ -643,10 +566,7 @@ function Invoke-BGSwDeleteBatch {
     Write-Host "------------------------------------------------------------"
     foreach ($x in $todo) {
         $what = if ($x.Target) { "delete $($x.Target)" } else { 'deployment resource only' }
-        $flags = New-Object System.Collections.Generic.List[string]
-        if ($x.NeedsStart) { $flags.Add('start briefly to unprotect') }
-        if ($x.Window -and $x.Window.Protected) { $flags.Add('window override') }
-        $note = if ($flags.Count -gt 0) { "  [$($flags -join '; ')]" } else { '' }
+        $note = if ($x.Window -and $x.Window.Protected) { '  [window override]' } else { '' }
         Write-Host ("  {0,-40} [{1}]  production {2} stays | {3}{4}" -f $x.Name, $x.Roles.Status, $x.Roles.Production.Id, $what, $note) -ForegroundColor Yellow
     }
     if ($snap) { Write-Host "  Final snapshot: $(if ($snap -eq 'keep') { 'YES, one per old Blue' } else { 'NO' })" -ForegroundColor $(if ($snap -eq 'keep') { 'Cyan' } else { 'Red' }) }
@@ -667,67 +587,16 @@ function Invoke-BGSwDeleteBatch {
         return
     }
 
-    # Concurrent start path when 2+ stopped protected old Blues need starting: remove BG resources & start all at once
     $done = 0
-    $multiStart = if ($action -eq 'oldblue' -and $allowStartStopped) { @($todo | Where-Object { $_.NeedsStart }) } else { @() }
-    $preStarted = @{}
-    if ($multiStart.Count -gt 1 -and -not $global:DryRun) {
-        Write-Host ""
-        Write-Host "Deleting $($multiStart.Count) Blue/Green resource(s) and starting stopped old Blues concurrently..." -ForegroundColor Cyan
-        $bgDeleted = [System.Collections.Generic.List[object]]::new()
-        foreach ($x in $multiStart) {
-            $np = Test-BGSwNotProduction -Candidate $x.Roles.Other -Production $x.Roles.Production -BGDeploymentId $x.Id -Role old -CandidateDetails $x.Details -ProductionDetails $x.ProdDetails
-            if ($np) { Write-Host "  REFUSED ($($x.Name)): $np" -ForegroundColor Red; $preStarted[$x.Id] = 'failed'; continue }
-            if (Remove-BGSwDeploymentResource -BGDeploymentId $x.Id -Status $x.Roles.Status) { $bgDeleted.Add($x) }
-            else { Write-Host "  Could not delete Blue/Green resource '$($x.Id)' - skipping '$($x.Target)'." -ForegroundColor Red; $preStarted[$x.Id] = 'failed' }
-        }
-        # Wait until all deleted BG resources disappear (1 list call per 5 s)
-        $waitIds = [System.Collections.Generic.List[string]]::new()
-        foreach ($x in $bgDeleted) { $waitIds.Add($x.Id) }
-        $bgDeadline = (Get-Date).AddSeconds(180)
-        while ($waitIds.Count -gt 0 -and (Get-Date) -lt $bgDeadline) {
-            try {
-                $allBgs = @(Get-BlueGreenDeployments -Force -ThrowOnError | Where-Object { $_ })
-                $alive = @{}
-                foreach ($b in $allBgs) { $alive[[string]$b.BlueGreenDeploymentIdentifier] = $true }
-                $still = [System.Collections.Generic.List[string]]::new()
-                foreach ($wid in $waitIds) { if ($alive.ContainsKey($wid)) { $still.Add($wid) } }
-                $waitIds = $still
-                if ($waitIds.Count -eq 0) { break }
-            } catch { Write-RdsIgnored $_ }
-            if (Wait-BGSwEscape -Seconds 5) { break }
-        }
-        foreach ($x in $bgDeleted) {
-            if ($waitIds -contains $x.Id) {
-                Write-Host "  Blue/Green resource '$($x.Id)' still deleting - skipping '$($x.Target)'." -ForegroundColor Yellow
-                $preStarted[$x.Id] = 'failed'
-                continue
-            }
-            $sVerb = if ($x.Type -eq 'cluster') { 'start-db-cluster' } else { 'start-db-instance' }
-            $sFlag = if ($x.Type -eq 'cluster') { '--db-cluster-identifier' } else { '--db-instance-identifier' }
-            try {
-                Write-Host "  Starting '$($x.Target)'..." -ForegroundColor Cyan
-                Invoke-AWS-WithRetry -Arguments @('rds', $sVerb, $sFlag, $x.Target, '--profile', $global:AWSProfile) | Out-Null
-                $x.Details.Status = 'starting'
-                $preStarted[$x.Id] = 'started'
-            } catch {
-                Write-Host "  Could not start '$($x.Target)' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
-                $preStarted[$x.Id] = 'failed'
-            }
-        }
-    }
-
     foreach ($x in $todo) {
-        if ($preStarted[$x.Id] -eq 'failed') { continue }
         Write-Host ""
         Write-Host "--- $($x.Name) ---" -ForegroundColor Cyan
         $ok = switch ($action) {
             'resource' { Invoke-BGSwDeleteResourceOnly -Deployment $x.Bg -Roles $x.Roles -Confirmed }
             'oldblue' {
-                $skipBgDel = ($preStarted[$x.Id] -eq 'started')
                 Invoke-BGSwDeleteOldBlue -BGDeploymentId $x.Id -Roles $x.Roles -FinalSnapshot $snap -Confirmed `
-                    -AllowProtectionWindowOverride:$allowWindowOverride -StartStoppedProtected:$allowStartStopped `
-                    -PrefetchedOldDetails $x.Details -PrefetchedProdDetails $x.ProdDetails -SkipDeploymentDelete:$skipBgDel
+                    -AllowProtectionWindowOverride:$allowWindowOverride `
+                    -PrefetchedOldDetails $x.Details -PrefetchedProdDetails $x.ProdDetails
             }
             'green' { Invoke-BGSwDeleteGreen -Deployment $x.Bg -Roles $x.Roles -Confirmed }
         }
