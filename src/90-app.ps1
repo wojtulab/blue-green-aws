@@ -705,27 +705,9 @@ function Start-UpdateCheckJob {
 }
 
 function Show-UpdateNotice {
-    # Harvests the background version check when it has finished and shows the notice once (default answer: No).
+    # Harvests the background version check when it has finished. No prompt: a newer version shows only as
+    # the yellow [NEW] badge at "Check Published Version" in the client menu.
     [void](Receive-UpdateCheck)
-    if ($global:UpdateAvailable -and -not $global:UpdateNoticeShown) {
-        $global:UpdateNoticeShown = $true
-        Write-Host ""
-        Write-Host "====================================================" -ForegroundColor Cyan
-        Write-Host "  NEW VERSION PUBLISHED" -ForegroundColor Green
-        Write-Host "  Current:   $($global:UpdateAvailable.CurrentVersion)" -ForegroundColor White
-        Write-Host "  Published: $($global:UpdateAvailable.NewVersion)" -ForegroundColor Green
-        Write-Host "  The tool does not update itself - download it by hand." -ForegroundColor Gray
-        Write-Host "====================================================" -ForegroundColor Cyan
-        Write-Host ""
-        $updateChoice = Read-Host "Open the repository in the browser? (y/N)"
-        if ("$updateChoice".Trim() -ieq 'y') {
-            [void](Open-ReleasePage)
-            Read-Host "Press Enter to continue with the current version..."
-        } else {
-            Write-Host "Continuing with the current version." -ForegroundColor DarkGray
-        }
-    }
-
 }
 
 function Start-RdsMain {

@@ -13,13 +13,10 @@
     $picked = @(Select-BGSwDeployment -Title "Select Deployments for Batch Switchover + Stop Old Blue (type e.g. AVAILABLE to filter by status)" -MultiSelect -ShowReadiness)
     if ($picked.Count -eq 0) { return }
 
-    $timeout = Read-BGSwSwitchoverTimeout -Prompt "Switchover timeout in seconds per deployment (AWS minimum 30)"
-    if ($null -eq $timeout) { Write-Host "Operation cancelled." -ForegroundColor Yellow; Read-Host "Press Enter to menu..." | Out-Null; return }
-    $lagRetryDelay = Read-BGSwIntegerInRange -Prompt "Delay in seconds between replica lag re-checks" -Min 1 -Max 300 -Default 5
-    if ($null -eq $lagRetryDelay) { Write-Host "Operation cancelled." -ForegroundColor Yellow; Read-Host "Press Enter to menu..." | Out-Null; return }
-
-    $retrySet = Read-BGSwRollbackRetrySettings
-    if ($null -eq $retrySet) { Write-Host "Operation cancelled." -ForegroundColor Yellow; Read-Host "Press Enter to menu..." | Out-Null; return }
+    # No questions up front: timeout 300 s, lag re-check every 5 s; rollback retries are asked only after a rollback.
+    $timeout = 300
+    $lagRetryDelay = 5
+    $retrySet = $null
 
     # --- Pre-check (fresh status / tasks / replica lag) - a failing deployment is excluded ---
     $maxLagRetries = 3
@@ -113,7 +110,7 @@
     }
 
     Write-Host "This will SWITCH OVER (timeout $timeout s each) and then STOP the old Blue of:" -ForegroundColor Yellow
-    if ($retrySet.Retries -gt 0) { Write-Host "  After a rollback by AWS each deployment is retried up to $($retrySet.Retries) times, $($retrySet.DelaySeconds / 60) min apart (fresh check, lag <= 1 s, 60 s countdown)." -ForegroundColor Yellow }
+    if ($retrySet -and $retrySet.Retries -gt 0) { Write-Host "  After a rollback by AWS each deployment is retried up to $($retrySet.Retries) times, $($retrySet.DelaySeconds / 60) min apart (fresh check, lag <= 1 s, 60 s countdown)." -ForegroundColor Yellow }
     foreach ($c in $toRun) {
         Write-Host "  - $($c.BGName)  (production '$($c.SourceId)'; the old Blue is identified from AWS after the switchover)" -ForegroundColor White
     }
@@ -196,7 +193,8 @@
             Write-Host ""
             Write-Host "Polling switchover status for $($started.Count) deployment(s)..." -ForegroundColor Cyan
             Wait-BGSwSwitchoverCompletion -Items $started -TimeoutSeconds $timeout
-            if ($retrySet.Retries -gt 0) { Invoke-BGSwRollbackRetry -Items $started -TimeoutSeconds $timeout -Retries $retrySet.Retries -DelaySeconds $retrySet.DelaySeconds }
+            if ($null -eq $retrySet -and @($started | Where-Object { $_.FinalStatus -eq 'ROLLED_BACK' }).Count -gt 0) { $retrySet = Read-BGSwRetryAfterRollback -Items $started }
+            if ($retrySet -and $retrySet.Retries -gt 0) { Invoke-BGSwRollbackRetry -Items $started -TimeoutSeconds $timeout -Retries $retrySet.Retries -DelaySeconds $retrySet.DelaySeconds }
         }
         Clear-InstanceCache
         Clear-BGDeploymentsCache
@@ -260,7 +258,7 @@
     if ($global:DryRun) {
         Write-Host ""
         Write-Host "[DRY-RUN] No switchover was started. A real run would poll every 15 s (up to $($timeout + 300) s), then for each" -ForegroundColor Magenta
-        if ($retrySet.Retries -gt 0) { Write-Host "after a rollback by AWS it would retry up to $($retrySet.Retries) times, $($retrySet.DelaySeconds / 60) min apart, and then for each" -ForegroundColor Magenta }
+        if ($retrySet -and $retrySet.Retries -gt 0) { Write-Host "after a rollback by AWS it would retry up to $($retrySet.Retries) times, $($retrySet.DelaySeconds / 60) min apart, and then for each" -ForegroundColor Magenta }
         Write-Host "completed deployment identify the old Blue from AWS, verify the new production and stop the old Blue." -ForegroundColor Magenta
         $batchRunbook = Save-RdsRunbook -Title "batch switchover" -Checks @($toRun | ForEach-Object { $_.Checks } | Where-Object { $_ })
         Write-Host "Runbook written: $batchRunbook" -ForegroundColor Magenta

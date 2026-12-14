@@ -866,6 +866,22 @@ function Invoke-BGSwRollbackRetry {
     }
 }
 
+function Read-BGSwRetryAfterRollback {
+    <#
+    .DESCRIPTION
+    Asked only when a switchover was rolled back by AWS (not before PROMOTE): shows the rolled-back items and their
+    last replica lag reason, then Read-BGSwRollbackRetrySettings. Returns @{ Retries; DelaySeconds } (Retries 0 = no retry).
+    #>
+    param([object[]]$Items)
+    $rb = @($Items | Where-Object { $_.FinalStatus -eq 'ROLLED_BACK' })
+    if ($rb.Count -eq 0) { return [PSCustomObject]@{ Retries = 0; DelaySeconds = 0 } }
+    Write-Host ""
+    foreach ($i in $rb) { Write-Host "  $($i.BGName): rolled back by AWS$(if ($i.StatusDetails) { " - $($i.StatusDetails)" })" -ForegroundColor Red }
+    $set = Read-BGSwRollbackRetrySettings
+    if ($null -eq $set) { return [PSCustomObject]@{ Retries = 0; DelaySeconds = 0 } }
+    return $set
+}
+
 function Read-BGSwRollbackRetrySettings {
     # Asked once before the PROMOTE confirmation. Returns @{ Retries; DelaySeconds } or $null (cancel). Default 3 (0 = off).
     $n = Read-BGSwIntegerInRange -Prompt "Retries after an AWS rollback (0-3; each attempt can block writes for up to the timeout)" -Min 0 -Max 3 -Default 3

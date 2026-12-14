@@ -531,6 +531,12 @@ function Invoke-BGSwAfterSwitchoverInteractive {
         $whyLeft = if ($AutoStopOldBlue -eq $false) { 'auto-stop declined before switchover' } else { 'stop or delete it when ready' }
         Write-Host "  Old Blue '$($old.Id)' left running ($whyLeft)." -ForegroundColor Yellow
     }
+    # Plain-text line for the client (Teams), same idea as the batch summary's "copy below" block
+    $oldState = if (-not $doStop) { 'is still running' } elseif ($stopRes -in @('stopping', 'stopped')) { "is $stopRes" } elseif ($stopRes -like 'dry-run*') { "- $stopRes" } else { "stop failed ($stopRes)" }
+    Write-Host ""
+    Write-Host "  --------------------------------------------- (copy below) -----" -ForegroundColor DarkGray
+    Write-Host "$PreSwitchoverSourceId - switchover complete, old instance $oldState"
+    Write-Host "  ---------------------------------------------------------------" -ForegroundColor DarkGray
 
     Write-Host ""
     $runCleanup = Read-InstOpsYesNo -Prompt "Run post-switchover cleanup wizard now? [y/N] (default: no)" -Default $false
@@ -660,19 +666,17 @@ function Invoke-Switchover-Interactive {
         Write-Host " - ALL OK" -ForegroundColor Green
     }
 
-    # --- Timeout first (before any lag waiting), then the max wait, then the typed confirmation ---
+    # --- Timeout: asked only when the replica lag was not OK (normal case: 300 s, no question).
+    # Rollback retries are asked only after AWS actually rolled the switchover back (Read-BGSwRetryAfterRollback).
     Write-Host ""
-    $timeout = Read-BGSwSwitchoverTimeout
-    if ($null -eq $timeout) {
-        Write-Host "Operation cancelled." -ForegroundColor Yellow
-        Read-Host "Press Enter to menu..." | Out-Null
-        return
-    }
-    $retrySet = Read-BGSwRollbackRetrySettings
-    if ($null -eq $retrySet) {
-        Write-Host "Operation cancelled." -ForegroundColor Yellow
-        Read-Host "Press Enter to menu..." | Out-Null
-        return
+    $timeout = 300
+    if ($lagBlocked -or $lagUnknown) {
+        $timeout = Read-BGSwSwitchoverTimeout
+        if ($null -eq $timeout) {
+            Write-Host "Operation cancelled." -ForegroundColor Yellow
+            Read-Host "Press Enter to menu..." | Out-Null
+            return
+        }
     }
     $maxWaitMin = 0
     if ($mode -eq 'wait') {
@@ -684,11 +688,11 @@ function Invoke-Switchover-Interactive {
         }
         Write-Host "  Auto-wait: poll lag every 10s (max $maxWaitMin min), auto-switchover when lag <= 1s (ESC = pause)." -ForegroundColor Cyan
     }
-    $retrySummary = if ($retrySet.Retries -gt 0) { " | Rollback retries: $($retrySet.Retries)x every $($retrySet.DelaySeconds / 60)m" } else { '' }
-    Write-Host "  Settings: timeout ${timeout}s | auto-stop old Blue: $(if ($wantAutoStopOldBlue) { 'YES' } else { 'NO' })$retrySummary" -ForegroundColor White
+    $lagShown = if ($lag -and $lag.Text) { $lag.Text } else { 'unknown' }
+    Write-Host "  Settings: timeout ${timeout}s | replica lag: $lagShown | auto-stop old Blue: $(if ($wantAutoStopOldBlue) { 'YES' } else { 'NO' })" -ForegroundColor White
     # R2 restore point: asked here, with the other confirmation questions; taken right before the switchover (after any lag wait)
-    $snapOnProd = ((Get-ProfileEnvironmentClass) -eq 'PROD')
-    $wantPreSnap = Read-InstOpsYesNo -Prompt $(if ($snapOnProd) { "Create a snapshot of '$sourceId' before the switchover? [Y/n] (PROD: default yes)" } else { "Create a snapshot of '$sourceId' before the switchover? (y/N)" }) -Default $snapOnProd
+    # default No everywhere (also PROD): the Blue stays as the old instance after the switchover
+    $wantPreSnap = Read-InstOpsYesNo -Prompt "Create a snapshot of '$sourceId' before the switchover? (y/N)" -Default $false
     if ($wantPreSnap) {
         $quotaOk = if ($sourceType -eq 'cluster') { Confirm-SnapshotQuota -ClusterSlots 1 } else { Confirm-SnapshotQuota -InstanceSlots 1 }
         if (-not $quotaOk) {
@@ -788,7 +792,7 @@ function Invoke-Switchover-Interactive {
 
     # R4: the commands of this switchover (dry run) go into its runbook
     Reset-RdsRunbook
-    # R2 restore point: PROD default yes. Created and waited for BEFORE the checks below, which therefore run after it.
+    # R2 restore point: default no. Created and waited for BEFORE the checks below, which therefore run after it.
     $preSnap = ''
     if ($wantPreSnap) {
         $preSnap = New-BGSwPreSwitchSnapshotName -Id $sourceId
@@ -858,6 +862,7 @@ function Invoke-Switchover-Interactive {
     Write-Log "Switchover started for $bgId - waiting for completion..." -NoConsole
     $item = [PSCustomObject]@{ BGId = $bgId; BGName = $bgName; FirstBlockingIds = $firstBlockingIds; Attempts = 1; RetryNote = ''; SwitchoverError = '' }
     Wait-BGSwSwitchoverCompletion -Items @($item) -TimeoutSeconds $timeout
+    $retrySet = Read-BGSwRetryAfterRollback -Items @($item)
     if ($retrySet.Retries -gt 0) {
         $lagMax = if ($maxWaitMin -gt 0) { $maxWaitMin * 60 } else { 1800 }
         Invoke-BGSwRollbackRetry -Items @($item) -TimeoutSeconds $timeout -Retries $retrySet.Retries -DelaySeconds $retrySet.DelaySeconds -LagMaxSeconds $lagMax
