@@ -164,7 +164,7 @@ function Confirm-SnapshotQuota {
     if (($InstanceSlots + $ClusterSlots) -le 0) { return $true }
 
     while ($true) {
-        $u = Get-ManualSnapshotUsage
+        $u = Get-ManualSnapshotUsage -NeedInstance:($InstanceSlots -gt 0) -NeedCluster:($ClusterSlots -gt 0)
         if ($null -eq $u) {
             Write-Host "WARNING: Could not verify the manual snapshot quota (API error)." -ForegroundColor Yellow
             $resp = Read-Host "'F' to proceed anyway, ENTER to re-check, 'Q' to quit"
@@ -232,6 +232,7 @@ function global:Clear-ParameterGroupCache {
 
 function Start-InstanceCacheWarmJob {
     $key = Get-SessionCacheKey
+    if ($global:SsoNeedsRefresh) { return }
     $age = if ($global:RDSInstancesCacheTime -and $global:RDSInstancesCacheKey -eq $key) { ((Get-Date) - $global:RDSInstancesCacheTime).TotalSeconds } else { 9999 }
     if ($age -lt $script:CacheTTLSeconds) { return }
     if (-not $global:AWSProfile) { return }
@@ -260,9 +261,13 @@ function Get-CachedRDSInstances {
     $cacheDuration = $script:CacheTTLSeconds
     $key = Get-SessionCacheKey
 
-    # Harvest background warm job if completed - only if it was started for THIS profile/region
+    # Harvest background warm job if completed (or wait for an in-flight one instead of firing a duplicate CLI call)
     if ($global:RDSCacheWarmJob) {
         $jobState = $global:RDSCacheWarmJob.State
+        if (-not $Force -and $global:RDSCacheWarmJobKey -eq $key -and ($jobState -eq 'Running' -or $jobState -eq 'NotStarted')) {
+            try { Wait-Job -Job $global:RDSCacheWarmJob -Timeout 20 | Out-Null } catch { Write-RdsIgnored $_ }
+            $jobState = $global:RDSCacheWarmJob.State
+        }
         if ($jobState -eq 'Completed') {
             try {
                 $warmJson = Receive-Job $global:RDSCacheWarmJob -ErrorAction SilentlyContinue
@@ -404,6 +409,50 @@ function Get-BlueGreenDeployments {
     }
 }
 
+function global:Update-RdsAndBGCacheParallel {
+    <#
+    .DESCRIPTION
+    Refreshes RDS instances and Blue/Green deployments concurrently when both caches are stale
+    (or -Force is set), cutting two sequential Wi-Fi roundtrips to one. Safe fallback on errors.
+    #>
+    param([switch]$Force, [switch]$Quiet)
+    $key = Get-SessionCacheKey
+    $now = Get-Date
+    $needInst = $Force -or ($global:RDSInstancesCacheKey -ne $key) -or ($null -eq $global:RDSInstancesCache) -or (-not $global:RDSInstancesCacheTime) -or (($now - $global:RDSInstancesCacheTime).TotalSeconds -ge $script:CacheTTLSeconds)
+    $needBg = $Force -or ($script:BGDeploymentsCacheKey -ne $key) -or ($null -eq $script:BGDeploymentsCache) -or (-not $script:BGDeploymentsCacheTime) -or (($now - $script:BGDeploymentsCacheTime).TotalSeconds -ge $script:CacheTTLSeconds)
+    $out = [PSCustomObject]@{ RanParallel = $false; InstancesOk = (-not $needInst); BGDeploymentsOk = (-not $needBg) }
+    if (-not ($needInst -and $needBg)) { return $out }
+    if (-not $global:AWSProfile) { return $out }
+    Write-Log "Refreshing RDS instances and Blue/Green deployments in parallel..." -ForegroundColor DarkGray -NoConsole:$Quiet
+    $specs = @(
+        @{ Key = 'inst'; Args = @('rds', 'describe-db-instances', '--query', 'DBInstances[*]', '--output', 'json', '--profile', $global:AWSProfile) }
+        @{ Key = 'bg';   Args = @('rds', 'describe-blue-green-deployments', '--output', 'json', '--profile', $global:AWSProfile) }
+    )
+    $res = Invoke-ParallelAwsRead -Specs $specs -ThrottleLimit 2
+    $out.RanParallel = $true
+    $doneAt = Get-Date
+    $ri = $res['inst']
+    if ($ri -and $ri.Ok) {
+        $d = $ri.Data
+        if ($d -is [Array]) { $global:RDSInstancesCache = $d }
+        elseif ($d) { $global:RDSInstancesCache = @($d) }
+        else { $global:RDSInstancesCache = @() }
+        $global:RDSInstancesCacheTime = $doneAt
+        $global:RDSInstancesCacheKey = $key
+        $global:RDSInstancesCacheError = $null
+        $out.InstancesOk = $true
+    }
+    $rb = $res['bg']
+    if ($rb -and $rb.Ok) {
+        $bd = $rb.Data
+        $script:BGDeploymentsCache = if ($bd -and $bd.BlueGreenDeployments) { @($bd.BlueGreenDeployments) } else { @() }
+        $script:BGDeploymentsCacheTime = $doneAt
+        $script:BGDeploymentsCacheKey = $key
+        $out.BGDeploymentsOk = $true
+    }
+    return $out
+}
+
 function global:Get-BlueGreenDeployment {
     <#
     .DESCRIPTION
@@ -456,14 +505,51 @@ function global:Get-ManualSnapshotUsage {
     .DESCRIPTION
     Returns @{ InstanceCount; ClusterCount; InstanceQuota; ClusterQuota } for the current
     account/region, or $null when the counts could not be read.
+    Skips unrequested snapshot types (-NeedInstance / -NeedCluster) and runs required calls in parallel.
     #>
+    param([bool]$NeedInstance = $true, [bool]$NeedCluster = $true)
     Write-Log "Checking manual snapshot quota..." -ForegroundColor Cyan
     try {
-        # --output text prints one number per result page -> sum them
-        $instOut = Invoke-AWS-WithRetry -Arguments @("rds", "describe-db-snapshots", "--snapshot-type", "manual", "--query", "length(DBSnapshots)", "--output", "text", "--profile", $global:AWSProfile)
-        $instCount = [int](@($instOut | Where-Object { "$_".Trim() -match '^\d+$' } | ForEach-Object { [int]"$_".Trim() }) | Measure-Object -Sum).Sum
-        $clusOut = Invoke-AWS-WithRetry -Arguments @("rds", "describe-db-cluster-snapshots", "--snapshot-type", "manual", "--query", "length(DBClusterSnapshots)", "--output", "text", "--profile", $global:AWSProfile)
-        $clusCount = [int](@($clusOut | Where-Object { "$_".Trim() -match '^\d+$' } | ForEach-Object { [int]"$_".Trim() }) | Measure-Object -Sum).Sum
+        $key = Get-SessionCacheKey
+        $needQuota = (-not $script:SnapshotQuotaCache -or $script:SnapshotQuotaCache.Key -ne $key)
+        $specs = New-Object System.Collections.Generic.List[object]
+        if ($NeedInstance) {
+            $specs.Add(@{ Key = 'inst'; Json = $false; Args = @('rds', 'describe-db-snapshots', '--snapshot-type', 'manual', '--query', 'length(DBSnapshots)', '--output', 'text', '--profile', $global:AWSProfile) })
+        }
+        if ($NeedCluster) {
+            $specs.Add(@{ Key = 'clus'; Json = $false; Args = @('rds', 'describe-db-cluster-snapshots', '--snapshot-type', 'manual', '--query', 'length(DBClusterSnapshots)', '--output', 'text', '--profile', $global:AWSProfile) })
+        }
+        if ($needQuota) {
+            $specs.Add(@{ Key = 'quota'; Json = $true; Args = @('service-quotas', 'list-service-quotas', '--service-code', 'rds', '--query', 'Quotas[].{N:QuotaName,C:QuotaCode,V:Value}', '--profile', $global:AWSProfile) })
+        }
+        $res = Invoke-ParallelAwsRead -Specs $specs.ToArray() -ThrottleLimit 3
+
+        $instCount = 0
+        if ($NeedInstance) {
+            $ri = $res['inst']
+            if (-not $ri -or -not $ri.Ok) { throw (New-AwsCliError -Message $(if ($ri) { $ri.Error } else { 'describe-db-snapshots failed' }) -Kind $(if ($ri) { $ri.Kind } else { 'Unknown' }) -Code '' -ExitCode $(if ($ri) { $ri.Exit } else { 255 })) }
+            $instLines = @($ri.Raw -split "`r?`n")
+            $instCount = [int](@($instLines | Where-Object { "$_".Trim() -match '^\d+$' } | ForEach-Object { [int]"$_".Trim() }) | Measure-Object -Sum).Sum
+        }
+        $clusCount = 0
+        if ($NeedCluster) {
+            $rc = $res['clus']
+            if (-not $rc -or -not $rc.Ok) { throw (New-AwsCliError -Message $(if ($rc) { $rc.Error } else { 'describe-db-cluster-snapshots failed' }) -Kind $(if ($rc) { $rc.Kind } else { 'Unknown' }) -Code '' -ExitCode $(if ($rc) { $rc.Exit } else { 255 })) }
+            $clusLines = @($rc.Raw -split "`r?`n")
+            $clusCount = [int](@($clusLines | Where-Object { "$_".Trim() -match '^\d+$' } | ForEach-Object { [int]"$_".Trim() }) | Measure-Object -Sum).Sum
+        }
+        if ($needQuota -and $res['quota'] -and $res['quota'].Ok -and $res['quota'].Data -and @($res['quota'].Data).Count -gt 0) {
+            $inst = 100; $clus = 100
+            foreach ($x in @($res['quota'].Data)) {
+                if (-not $x -or $null -eq $x.V) { continue }
+                if ($x.C -eq 'L-272F1212' -or ($x.N -match '(?i)manual' -and $x.N -match '(?i)snapshot' -and $x.N -match '(?i)instance')) { $inst = [int][double]$x.V }
+                elseif ($x.N -match '(?i)manual' -and $x.N -match '(?i)snapshot' -and $x.N -match '(?i)cluster') { $clus = [int][double]$x.V }
+            }
+            $script:MaxManualSnapshots = $inst
+            $script:MaxManualClusterSnapshots = $clus
+            $script:ManualSnapshotQuotaFetched = $true
+            $script:SnapshotQuotaCache = [PSCustomObject]@{ Key = $key; InstanceQuota = $inst; ClusterQuota = $clus }
+        }
         $q = Get-RdsSnapshotQuotas
         return [PSCustomObject]@{
             InstanceCount = $instCount
@@ -510,21 +596,60 @@ function global:Get-EngineVersionInfo {
     return $obj
 }
 
+function global:Get-EngineFamilyCacheFile {
+    param([Parameter(Mandatory = $true)][string]$Engine)
+    if (-not $global:LogDir) { return $null }
+    $scope = if ($global:AWSRegion) { $global:AWSRegion } elseif ($env:AWS_REGION) { $env:AWS_REGION } elseif ($env:AWS_DEFAULT_REGION) { $env:AWS_DEFAULT_REGION } elseif ($global:AWSProfile) { "prof_$($global:AWSProfile)" } else { 'default' }
+    return (Join-Path (Join-Path $global:LogDir 'cache') ("engine_families_{0}_{1}.json" -f ($scope -replace '[^A-Za-z0-9.-]', '_'), ($Engine.Trim() -replace '[^A-Za-z0-9.-]', '_')))
+}
+
+function global:Save-EngineFamilyCache {
+    param([Parameter(Mandatory = $true)][string]$Engine, [Parameter(Mandatory = $true)][hashtable]$Map)
+    if (-not $script:EngineVersionCache) { $script:EngineVersionCache = @{} }
+    $key = "$(Get-SessionCacheKey)|fam|$Engine"
+    $script:EngineVersionCache[$key] = @{ Time = Get-Date; Value = $Map }
+    if ($Map.Count -gt 0) {
+        $diskFile = Get-EngineFamilyCacheFile -Engine $Engine
+        if ($diskFile) {
+            try {
+                $dir = Split-Path -LiteralPath $diskFile -Parent
+                if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+                [System.IO.File]::WriteAllText($diskFile, (ConvertTo-Json -InputObject $Map -Compress), (New-Object System.Text.UTF8Encoding($false)))
+            } catch { Write-RdsIgnored $_ }
+        }
+    }
+}
+
 function global:Get-EngineFamilyMap {
     <#
     .DESCRIPTION
     ONE call for an engine: hashtable EngineVersion -> DBParameterGroupFamily for every version
-    (replaces one describe call per upgrade target). Throws on API errors.
+    (replaces one describe call per upgrade target). Cached in memory (10 min) and on disk (24 h,
+    engine metadata only - no customer data). Throws on API errors.
     #>
     param([Parameter(Mandatory = $true)][string]$Engine, [switch]$Force)
     if (-not $script:EngineVersionCache) { $script:EngineVersionCache = @{} }
     $key = "$(Get-SessionCacheKey)|fam|$Engine"
     $hit = Get-LookupCache -Cache $script:EngineVersionCache -Key $key
     if ($hit -and -not $Force) { return $hit.Value }
+    $diskFile = Get-EngineFamilyCacheFile -Engine $Engine
+    if (-not $Force -and $diskFile -and (Test-Path -LiteralPath $diskFile) -and ((Get-Date) - (Get-Item -LiteralPath $diskFile).LastWriteTime).TotalHours -lt 24) {
+        try {
+            $diskObj = [System.IO.File]::ReadAllText($diskFile) | ConvertFrom-Json
+            if ($diskObj) {
+                $dmap = @{}
+                foreach ($p in @($diskObj.PSObject.Properties)) { if ($p -and $p.Name) { $dmap[[string]$p.Name] = [string]$p.Value } }
+                if ($dmap.Count -gt 0) {
+                    $script:EngineVersionCache[$key] = @{ Time = Get-Date; Value = $dmap }
+                    return $dmap
+                }
+            }
+        } catch { Write-RdsIgnored $_ }
+    }
     $rows = Invoke-AwsJson -Arguments @("rds", "describe-db-engine-versions", "--engine", $Engine.Trim(), "--include-all", "--query", "DBEngineVersions[].{V:EngineVersion,F:DBParameterGroupFamily}", "--profile", $global:AWSProfile)
     $map = @{}
     foreach ($r in @($rows)) { if ($r -and $r.V) { $map[[string]$r.V] = [string]$r.F } }
-    $script:EngineVersionCache[$key] = @{ Time = Get-Date; Value = $map }
+    Save-EngineFamilyCache -Engine $Engine -Map $map
     return $map
 }
 
@@ -621,6 +746,8 @@ function Get-BGSwResourceDetails {
             $data = Invoke-AwsJson -Arguments @("rds", "describe-db-clusters", "--db-cluster-identifier", $Id, "--profile", $global:AWSProfile)
             $c = if ($data -and $data.DBClusters) { @($data.DBClusters)[0] } else { $null }
             if (-not $c) { return $null }
+            $cHasTags = ($null -ne $c.PSObject.Properties['TagList'])
+            $cTags = if ($cHasTags) { @($c.TagList | Where-Object { $_ }) } else { @() }
             return [PSCustomObject]@{
                 Id                 = [string]$c.DBClusterIdentifier
                 Type               = 'cluster'
@@ -639,11 +766,15 @@ function Get-BGSwResourceDetails {
                 Members            = @(@($c.DBClusterMembers) | Where-Object { $_ -and $_.DBInstanceIdentifier } | ForEach-Object { [string]$_.DBInstanceIdentifier })
                 Endpoint           = [string]$c.Endpoint
                 IsReadReplica      = $false
+                TagList            = $cTags
+                HasTagList         = $cHasTags
             }
         }
         $data = Invoke-AwsJson -Arguments @("rds", "describe-db-instances", "--db-instance-identifier", $Id, "--profile", $global:AWSProfile)
         $d = if ($data -and $data.DBInstances) { @($data.DBInstances)[0] } else { $null }
         if (-not $d) { return $null }
+        $dHasTags = ($null -ne $d.PSObject.Properties['TagList'])
+        $dTags = if ($dHasTags) { @($d.TagList | Where-Object { $_ }) } else { @() }
         return [PSCustomObject]@{
             Id                 = [string]$d.DBInstanceIdentifier
             Type               = 'db'
@@ -662,6 +793,8 @@ function Get-BGSwResourceDetails {
             Members            = @()
             Endpoint           = $(if ($d.Endpoint) { [string]$d.Endpoint.Address } else { '' })
             IsReadReplica      = (-not [string]::IsNullOrEmpty([string]$d.ReadReplicaSourceDBInstanceIdentifier))
+            TagList            = $dTags
+            HasTagList         = $dHasTags
         }
     } catch {
         if ((Get-AwsErrorKind $_) -eq 'NotFound') { return $null }
@@ -679,10 +812,19 @@ function global:Get-RdsProxyAttachments {
             return [PSCustomObject]@{ Checked = $true; TotalProxies = 0; MatchedProxies = @(); Error = $null }
         }
         $matched = New-Object System.Collections.Generic.List[string]
-        foreach ($px in $proxies) {
-            $tData = Invoke-AwsJson -Arguments @('rds', 'describe-db-proxy-targets', '--db-proxy-name', [string]$px.DBProxyName, '--profile', $global:AWSProfile)
+        if ($proxies.Count -eq 1) {
+            $tData = Invoke-AwsJson -Arguments @('rds', 'describe-db-proxy-targets', '--db-proxy-name', [string]$proxies[0].DBProxyName, '--profile', $global:AWSProfile)
             $hit = @($tData.Targets | Where-Object { $_ -and [string]$_.RdsResourceId -eq $ResourceId })
-            if ($hit.Count -gt 0) { $matched.Add([string]$px.DBProxyName) }
+            if ($hit.Count -gt 0) { $matched.Add([string]$proxies[0].DBProxyName) }
+        } else {
+            $specs = @($proxies | ForEach-Object { @{ Key = [string]$_.DBProxyName; Args = @('rds', 'describe-db-proxy-targets', '--db-proxy-name', [string]$_.DBProxyName, '--profile', $global:AWSProfile) } })
+            $res = Invoke-ParallelAwsRead -Specs $specs -ThrottleLimit 6
+            foreach ($px in $proxies) {
+                $r = $res[[string]$px.DBProxyName]
+                if (-not $r -or -not $r.Ok) { throw (New-AwsCliError -Message $(if ($r) { $r.Error } else { 'describe-db-proxy-targets failed' }) -Kind $(if ($r) { $r.Kind } else { 'Unknown' }) -Code '' -ExitCode $(if ($r) { $r.Exit } else { 255 })) }
+                $hit = @($r.Data.Targets | Where-Object { $_ -and [string]$_.RdsResourceId -eq $ResourceId })
+                if ($hit.Count -gt 0) { $matched.Add([string]$px.DBProxyName) }
+            }
         }
         return [PSCustomObject]@{ Checked = $true; TotalProxies = $proxies.Count; MatchedProxies = $matched.ToArray(); Error = $null }
     } catch {
@@ -714,18 +856,27 @@ function Get-BGSwProtectionWindow {
     .DESCRIPTION
     W-4: the old Blue is protected for ProtectionWindowHours (default 24, rds_bg_manager.config.psd1) after
     the switchover, because Blue/Green has no switch-back: while the old Blue exists it is the fast way back.
-    Reads the bg-switchover-date tag (UTC, yyyy-MM-ddTHH:mm:ssZ). A date-only tag from an older run is read as
-    the END of that day (the conservative choice). No readable tag = unknown = Protected.
-    Returns Protected, Known, Hours, Text.
+    Reads the bg-switchover-date tag (from -TagValue, -TagList when already fetched, or list-tags-for-resource),
+    then falls back to the local switchover state file (logs\switchover_<bgId>_*.json -> savedAt) because
+    custom AWS tags are not written on Terraform-managed accounts. Returns Protected, Known, Hours, Text.
     #>
-    param([string]$Arn, [string]$TagValue = '')
+    param(
+        [string]$Arn,
+        [string]$TagValue = '',
+        [object[]]$TagList = @(),
+        [switch]$HasTagList,
+        [string]$BGDeploymentId = ''
+    )
     $hours = 24
     if ($Global:Config -and $null -ne $Global:Config['ProtectionWindowHours']) {
         $parsedH = 0
         if ([int]::TryParse([string]$Global:Config['ProtectionWindowHours'], [ref]$parsedH) -and $parsedH -ge 0) { $hours = $parsedH }
     }
     $tag = $TagValue.Trim()
-    if (-not $tag -and $Arn -like 'arn:*') {
+    if (-not $tag -and $HasTagList) {
+        $tHit = @($TagList | Where-Object { $_ -and $_.Key -eq 'bg-switchover-date' } | ForEach-Object { [string]$_.Value })
+        if ($tHit.Count -gt 0) { $tag = $tHit[0].Trim() }
+    } elseif (-not $tag -and $Arn -like 'arn:*') {
         try {
             $tag = (@(Invoke-AWS-WithRetry -Arguments @("rds", "list-tags-for-resource", "--resource-name", $Arn, "--query", "TagList[?Key=='bg-switchover-date'].Value", "--output", "text", "--profile", $global:AWSProfile)) -join '').Trim()
         } catch { $tag = '' }
@@ -734,17 +885,37 @@ function Get-BGSwProtectionWindow {
     $utc = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
     $when = [datetime]::MinValue
     $known = $false
+    $srcNote = ''
     if ($tag -and [datetime]::TryParseExact($tag, "yyyy-MM-dd'T'HH:mm:ss'Z'", $inv, $utc, [ref]$when)) { $known = $true }
     elseif ($tag -and [datetime]::TryParseExact($tag, 'yyyy-MM-dd', $inv, $utc, [ref]$when)) { $when = $when.AddDays(1).AddSeconds(-1); $known = $true }
+
+    # Local fallback: switchover_<bgId>_*.json saved by Save-BGSwSwitchoverState (no AWS tags needed)
+    if (-not $known -and $BGDeploymentId -and $global:LogDir -and (Test-Path -LiteralPath $global:LogDir)) {
+        try {
+            $safeId = ($BGDeploymentId -replace '[^A-Za-z0-9_.-]+', '_')
+            $files = @(Get-ChildItem -LiteralPath $global:LogDir -Filter "switchover_${safeId}_*.json" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)
+            foreach ($f in $files) {
+                try {
+                    $st = [System.IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json
+                    if ($st -and $st.savedAt) {
+                        $parsedAt = [datetime]::MinValue
+                        if ([datetime]::TryParse([string]$st.savedAt, $inv, $utc, [ref]$parsedAt)) {
+                            $when = $parsedAt; $known = $true; $srcNote = ', local state'; break
+                        }
+                    }
+                } catch { Write-RdsIgnored $_ }
+            }
+        } catch { Write-RdsIgnored $_ }
+    }
     if (-not $known) {
-        return [PSCustomObject]@{ Protected = $true; Known = $false; Hours = $hours; Text = 'unknown (no bg-switchover-date tag)' }
+        return [PSCustomObject]@{ Protected = ($hours -gt 0); Known = $false; Hours = $hours; Text = 'unknown (no switchover date)' }
     }
     $ageHours = ([datetime]::UtcNow - $when).TotalHours
     return [PSCustomObject]@{
         Protected = ($ageHours -lt $hours)
         Known     = $true
         Hours     = $hours
-        Text      = ('{0:N1} h ago (switched over {1:yyyy-MM-dd HH:mm} UTC)' -f $ageHours, $when)
+        Text      = ('{0:N1} h ago (switched over {1:yyyy-MM-dd HH:mm} UTC{2})' -f $ageHours, $when, $srcNote)
     }
 }
 

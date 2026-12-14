@@ -273,3 +273,116 @@ function Show-RdsPlannedCommand {
         Write-Host "  Warning: IRREVERSIBLE operation (full command & undo details in log)." -ForegroundColor Red
     }
 }
+
+function global:Invoke-ParallelAwsRead {
+    <#
+    .DESCRIPTION
+    Runs multiple read-only AWS CLI calls concurrently via Invoke-ParallelAws (PS 5.1+ safe).
+    Specs: objects/hashtables with Key, Args (string[]), and optional Json (bool, default $true).
+    Refuses mutating calls. When $global:SsoNeedsRefresh is set, runs the first spec sequentially
+    via Invoke-AWS-WithRetry so SSO OIDC refresh never races across parallel processes.
+    Auth / Throttling failures fall back to Invoke-AWS-WithRetry (login prompt / backoff preserved).
+    Returns hashtable Key -> @{ Ok; Data; Raw; Kind; Error; Exit }.
+    #>
+    param(
+        [object[]]$Specs,
+        [int]$ThrottleLimit = 6
+    )
+    $map = @{}
+    $list = @($Specs | Where-Object { $_ -and $_.Key -and $_.Args })
+    if ($list.Count -eq 0) { return $map }
+
+    $norm = New-Object System.Collections.Generic.List[object]
+    foreach ($s in $list) {
+        $a = @($s.Args | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+        if (Test-AwsMutatingCall -Arguments $a) {
+            throw (New-AwsCliError -Message "Invoke-ParallelAwsRead refused a mutating call: $(Format-AwsCommand -Arguments $a)" -Kind 'Validation' -Code 'MutatingNotAllowed' -ExitCode 255)
+        }
+        $wantJson = $true
+        if ($s -is [System.Collections.IDictionary]) {
+            if ($s.Contains('Json')) { $wantJson = [bool]$s['Json'] }
+        } elseif ($s.PSObject.Properties['Json']) {
+            $wantJson = [bool]$s.Json
+        }
+        if ($wantJson -and ($a -notcontains '--output')) { $a += @('--output', 'json') }
+        $norm.Add([PSCustomObject]@{ Key = [string]$s.Key; Args = [string[]]$a; Json = $wantJson })
+    }
+
+    $runOne = {
+        param($spec)
+        try {
+            $out = Invoke-AWS-WithRetry -Arguments $spec.Args
+            $raw = (@($out) -join "`n").Trim()
+            $data = $null
+            if ($spec.Json -and -not [string]::IsNullOrWhiteSpace($raw)) { $data = $raw | ConvertFrom-Json }
+            return [PSCustomObject]@{ Ok = $true; Data = $data; Raw = $raw; Kind = ''; Error = ''; Exit = 0 }
+        } catch {
+            $kind = Get-AwsErrorKind $_
+            $code = if ($_.Exception -and $_.Exception.Data -and $_.Exception.Data['ExitCode']) { [int]$_.Exception.Data['ExitCode'] } else { 255 }
+            return [PSCustomObject]@{ Ok = $false; Data = $null; Raw = ''; Kind = $kind; Error = "$($_.Exception.Message)".Trim(); Exit = $code }
+        }
+    }
+
+    if ($norm.Count -eq 1) {
+        $map[$norm[0].Key] = & $runOne $norm[0]
+        return $map
+    }
+
+    $startIdx = 0
+    # Avoid concurrent OIDC token refresh races on the first call after profile switch
+    if ($global:SsoNeedsRefresh) {
+        $map[$norm[0].Key] = & $runOne $norm[0]
+        $startIdx = 1
+        if (($norm.Count - $startIdx) -eq 1) {
+            $map[$norm[1].Key] = & $runOne $norm[1]
+            return $map
+        }
+    }
+
+    $jobs = New-Object System.Collections.Generic.List[object]
+    for ($i = $startIdx; $i -lt $norm.Count; $i++) {
+        $jobs.Add([PSCustomObject]@{ Index = $i; Args = $norm[$i].Args })
+    }
+    $rawRes = @(Invoke-ParallelAws -Jobs $jobs.ToArray() -ThrottleLimit $ThrottleLimit)
+    foreach ($r in $rawRes) {
+        $spec = $norm[$r.Index]
+        if ($r.Exit -eq 0) {
+            $global:SsoNeedsRefresh = $false
+            $raw = ([string]$r.Out).Trim()
+            $data = $null
+            try {
+                if ($spec.Json -and -not [string]::IsNullOrWhiteSpace($raw)) { $data = $raw | ConvertFrom-Json }
+                $map[$spec.Key] = [PSCustomObject]@{ Ok = $true; Data = $data; Raw = $raw; Kind = ''; Error = ''; Exit = 0 }
+            } catch {
+                $map[$spec.Key] = [PSCustomObject]@{ Ok = $false; Data = $null; Raw = $raw; Kind = 'ParseError'; Error = "$($_.Exception.Message)".Trim(); Exit = 0 }
+            }
+            if ($r.PSObject.Properties['Ms'] -and $global:LogDir) {
+                try {
+                    $tokens = @($spec.Args | Where-Object { $null -ne $_ } | ForEach-Object { "$_" })
+                    $entry = [ordered]@{
+                        ts       = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+                        profile  = (Get-AwsCallProfile -Arguments $spec.Args)
+                        service  = $(if ($tokens.Count -gt 0) { $tokens[0] } else { '' })
+                        op       = $(if ($tokens.Count -gt 1) { $tokens[1] } else { '' })
+                        ms       = [int]$r.Ms
+                        attempts = 1
+                        exit     = 0
+                        kind     = ''
+                    }
+                    Add-TextLine -Path (Join-Path $global:LogDir ("aws_calls_{0:yyyyMM}.jsonl" -f (Get-Date))) -Text (([PSCustomObject]$entry | ConvertTo-Json -Compress) + "`n")
+                } catch { Write-RdsIgnored $_ }
+            }
+            continue
+        }
+        $errText = (@([string]$r.Err, [string]$r.Out) | Where-Object { $_ } ) -join "`n"
+        $errText = $errText.Trim()
+        if (-not $errText) { $errText = "AWS CLI exited with code $($r.Exit)" }
+        $info = Get-AwsErrorInfo -Text $errText
+        if ($info.Kind -eq 'Auth' -or $info.Kind -eq 'Throttling') {
+            $map[$spec.Key] = & $runOne $spec
+        } else {
+            $map[$spec.Key] = [PSCustomObject]@{ Ok = $false; Data = $null; Raw = ([string]$r.Out).Trim(); Kind = $info.Kind; Error = $errText; Exit = [int]$r.Exit }
+        }
+    }
+    return $map
+}

@@ -241,8 +241,10 @@ function New-BGDeployment-Interactive {
             Write-Host "  The change number has no letters or digits usable in a name - the default name has no change part." -ForegroundColor DarkGray
         }
         $existingNames = $null
+        $fetchedBgsForPreflight = $null
         try {
-            $existingNames = @(@(Get-BlueGreenDeployments -Force -ThrowOnError) | Where-Object { $_ } | ForEach-Object { [string]$_.BlueGreenDeploymentName } | Where-Object { $_ })
+            $fetchedBgsForPreflight = @(@(Get-BlueGreenDeployments -Force -ThrowOnError) | Where-Object { $_ })
+            $existingNames = @($fetchedBgsForPreflight | ForEach-Object { [string]$_.BlueGreenDeploymentName } | Where-Object { $_ })
         } catch {
             Write-Host "Could not list existing Blue/Green deployments ($(Get-AwsErrorKind $_)) - the name is checked again before creating." -ForegroundColor Yellow
         }
@@ -266,6 +268,7 @@ function New-BGDeployment-Interactive {
             if ($plan.TargetParameterGroup) { $h.TargetParameterGroupName = $plan.TargetParameterGroup }
             if ($plan.TargetClusterParameterGroup) { $h.TargetClusterParameterGroupName = $plan.TargetClusterParameterGroup }
             if ($plan.TargetInstanceClass) { $h.TargetInstanceClass = $plan.TargetInstanceClass }
+            if ($null -ne $fetchedBgsForPreflight) { $h.KnownBlueGreenDeployments = $fetchedBgsForPreflight }
             return $h
         }
         $pf = & $buildPf
@@ -274,6 +277,7 @@ function New-BGDeployment-Interactive {
         $autoFix = Invoke-BGPreflightAutoFix -Results $checks -Plan $plan -SourceInstance $sourceObj
         if ($autoFix.Fixed) {
             if ($autoFix.RefreshedSource) { $sourceObj = $autoFix.RefreshedSource }
+            $fetchedBgsForPreflight = $null
             $pf = & $buildPf
             $checks = @(Test-BGDeploymentPreflight @pf)
             Show-BGPreflightResults -Results $checks
@@ -325,12 +329,12 @@ function global:New-BGPreflightResult {
 }
 
 function global:Get-BGPreflightParameterValue {
-    # Value of one parameter in a DB parameter group (-Cluster: DB cluster parameter group); $null when not set.
-    # Throws on API errors.
+    # Value of one user-modified parameter in a DB parameter group (-Cluster: DB cluster parameter group); $null when not set.
+    # Uses --source user so RDS returns 1 small page instead of all ~450 engine defaults. Throws on API errors.
     param([Parameter(Mandatory = $true)][string]$Group, [Parameter(Mandatory = $true)][string]$Parameter, [switch]$Cluster)
     $query = "Parameters[?ParameterName=='$Parameter'].ParameterValue"
     $cmd = if ($Cluster) { @('rds', 'describe-db-cluster-parameters', '--db-cluster-parameter-group-name', $Group) } else { @('rds', 'describe-db-parameters', '--db-parameter-group-name', $Group) }
-    $vals = @(Invoke-AwsJson -Arguments ($cmd + @('--query', $query, '--profile', $global:AWSProfile)))
+    $vals = @(Invoke-AwsJson -Arguments ($cmd + @('--query', $query, '--source', 'user', '--profile', $global:AWSProfile)))
     return @($vals | Where-Object { $null -ne $_ } | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' })[0]
 }
 
@@ -378,20 +382,35 @@ function global:Test-BGDeploymentPreflight {
         [string]$TargetParameterGroupName,
         [string]$TargetClusterParameterGroupName,
         [string]$TargetInstanceClass,
-        [object]$CachedInstance
+        [object]$CachedInstance,
+        [object[]]$KnownBlueGreenDeployments
     )
     $results = New-Object System.Collections.Generic.List[object]
     $supported = @(Get-BGCreateSupportedEngines)
     try {
-        # --- fresh source data ---
+        # --- Stage 1 (parallel): fresh source instance + BG list (if not just fetched) + target PG family checks ---
+        $s1Specs = New-Object System.Collections.Generic.List[object]
+        $s1Specs.Add(@{ Key = 'inst'; Args = @('rds', 'describe-db-instances', '--db-instance-identifier', $SourceInstanceId, '--profile', $global:AWSProfile) })
+        $hasKnownBgs = $PSBoundParameters.ContainsKey('KnownBlueGreenDeployments') -and ($null -ne $KnownBlueGreenDeployments)
+        if (-not $hasKnownBgs) {
+            $s1Specs.Add(@{ Key = 'bgs'; Args = @('rds', 'describe-blue-green-deployments', '--profile', $global:AWSProfile) })
+        }
+        if ($TargetParameterGroupName) {
+            $s1Specs.Add(@{ Key = 'tpg'; Json = $false; Args = @('rds', 'describe-db-parameter-groups', '--db-parameter-group-name', $TargetParameterGroupName, '--query', 'DBParameterGroups[0].DBParameterGroupFamily', '--output', 'text', '--profile', $global:AWSProfile) })
+        }
+        if ($TargetClusterParameterGroupName) {
+            $s1Specs.Add(@{ Key = 'tcpg'; Json = $false; Args = @('rds', 'describe-db-cluster-parameter-groups', '--db-cluster-parameter-group-name', $TargetClusterParameterGroupName, '--query', 'DBClusterParameterGroups[0].DBParameterGroupFamily', '--output', 'text', '--profile', $global:AWSProfile) })
+        }
+        $s1 = Invoke-ParallelAwsRead -Specs $s1Specs.ToArray() -ThrottleLimit 4
+
         $inst = $null
         $instKind = $null
-        try {
-            $d = Invoke-AwsJson -Arguments @('rds', 'describe-db-instances', '--db-instance-identifier', $SourceInstanceId, '--profile', $global:AWSProfile)
-            if ($d -and $d.DBInstances) { $inst = @($d.DBInstances)[0] }
+        $ri = $s1['inst']
+        if ($ri -and $ri.Ok) {
+            if ($ri.Data -and $ri.Data.DBInstances) { $inst = @($ri.Data.DBInstances)[0] }
             if (-not $inst) { $instKind = 'NotFound' }
-        } catch {
-            $instKind = Get-AwsErrorKind $_
+        } else {
+            $instKind = if ($ri) { $ri.Kind } else { 'Unknown' }
         }
         $fromCache = $false
         if ($instKind -eq 'NotFound') {
@@ -407,10 +426,15 @@ function global:Test-BGDeploymentPreflight {
         # Blue/Green deployments (needed for the "already part of" and the name checks)
         $bgs = @()
         $bgKind = $null
-        try {
-            $bgs = @(@(Get-BlueGreenDeployments -Force -ThrowOnError) | Where-Object { $_ })
-        } catch {
-            $bgKind = Get-AwsErrorKind $_
+        if ($hasKnownBgs) {
+            $bgs = @($KnownBlueGreenDeployments | Where-Object { $_ })
+        } else {
+            $rb = $s1['bgs']
+            if ($rb -and $rb.Ok) {
+                $bgs = if ($rb.Data -and $rb.Data.BlueGreenDeployments) { @($rb.Data.BlueGreenDeployments | Where-Object { $_ }) } else { @() }
+            } else {
+                $bgKind = if ($rb) { $rb.Kind } else { 'Unknown' }
+            }
         }
 
         $isAurora = $false
@@ -428,19 +452,20 @@ function global:Test-BGDeploymentPreflight {
             $clusterKind = $null
             $members = @($inst)
             if ($isAurora) {
-                try {
-                    $cd = Invoke-AwsJson -Arguments @('rds', 'describe-db-clusters', '--db-cluster-identifier', $clusterId, '--profile', $global:AWSProfile)
-                    if ($cd -and $cd.DBClusters) { $cluster = @($cd.DBClusters)[0] }
+                $aurRes = Invoke-ParallelAwsRead -Specs @(
+                    @{ Key = 'cl';  Args = @('rds', 'describe-db-clusters', '--db-cluster-identifier', $clusterId, '--profile', $global:AWSProfile) }
+                    @{ Key = 'mem'; Args = @('rds', 'describe-db-instances', '--filters', "Name=db-cluster-id,Values=$clusterId", '--profile', $global:AWSProfile) }
+                ) -ThrottleLimit 2
+                if ($aurRes['cl'] -and $aurRes['cl'].Ok) {
+                    if ($aurRes['cl'].Data -and $aurRes['cl'].Data.DBClusters) { $cluster = @($aurRes['cl'].Data.DBClusters)[0] }
                     if (-not $cluster) { $clusterKind = 'NotFound' }
-                } catch {
-                    $clusterKind = Get-AwsErrorKind $_
+                } else {
+                    $clusterKind = if ($aurRes['cl']) { $aurRes['cl'].Kind } else { 'Unknown' }
                 }
-                try {
-                    $md = Invoke-AwsJson -Arguments @('rds', 'describe-db-instances', '--filters', "Name=db-cluster-id,Values=$clusterId", '--profile', $global:AWSProfile)
-                    $fresh = @()
-                    if ($md -and $md.DBInstances) { $fresh = @(@($md.DBInstances) | Where-Object { $_ }) }
+                if ($aurRes['mem'] -and $aurRes['mem'].Ok -and $aurRes['mem'].Data -and $aurRes['mem'].Data.DBInstances) {
+                    $fresh = @(@($aurRes['mem'].Data.DBInstances) | Where-Object { $_ })
                     if ($fresh.Count -gt 0) { $members = $fresh }
-                } catch { Write-RdsIgnored $_ }
+                }
             }
 
             # Source status
@@ -680,12 +705,34 @@ function global:Test-BGDeploymentPreflight {
             }
         }
 
-        # Chosen custom target parameter group(s) must belong to the target family
+        # Chosen custom target parameter group(s) must belong to the target family (pre-fetched in Stage 1)
         if ($TargetParameterGroupName) {
-            $results.Add((Get-BGPreflightGroupFamilyResult -Name $TargetParameterGroupName -ExpectedFamily $TargetFamily))
+            $rtpg = $s1['tpg']
+            if ($rtpg -and $rtpg.Ok) {
+                $fam = ([string]$rtpg.Raw).Trim()
+                if (-not $fam -or $fam -eq 'None') { $results.Add((New-BGPreflightResult 'Target parameter group' 'WARN' "could not verify (no family returned for '$TargetParameterGroupName')")) }
+                elseif (-not $TargetFamily) { $results.Add((New-BGPreflightResult 'Target parameter group' 'WARN' "'$TargetParameterGroupName' is $fam - could not verify (target family unknown)")) }
+                elseif ($fam -eq $TargetFamily) { $results.Add((New-BGPreflightResult 'Target parameter group' 'PASS' "'$TargetParameterGroupName' ($fam)")) }
+                else { $results.Add((New-BGPreflightResult 'Target parameter group' 'FAIL' "'$TargetParameterGroupName' belongs to family $fam, but the target version needs $TargetFamily")) }
+            } elseif ($rtpg -and $rtpg.Kind -eq 'NotFound') {
+                $results.Add((New-BGPreflightResult 'Target parameter group' 'FAIL' "parameter group '$TargetParameterGroupName' does not exist"))
+            } else {
+                $results.Add((New-BGPreflightResult 'Target parameter group' 'WARN' "could not verify ($(if ($rtpg) { $rtpg.Kind } else { 'Unknown' }))"))
+            }
         }
         if ($TargetClusterParameterGroupName) {
-            $results.Add((Get-BGPreflightGroupFamilyResult -Name $TargetClusterParameterGroupName -ExpectedFamily $TargetFamily -Cluster))
+            $rtcpg = $s1['tcpg']
+            if ($rtcpg -and $rtcpg.Ok) {
+                $fam = ([string]$rtcpg.Raw).Trim()
+                if (-not $fam -or $fam -eq 'None') { $results.Add((New-BGPreflightResult 'Target cluster param group' 'WARN' "could not verify (no family returned for '$TargetClusterParameterGroupName')")) }
+                elseif (-not $TargetFamily) { $results.Add((New-BGPreflightResult 'Target cluster param group' 'WARN' "'$TargetClusterParameterGroupName' is $fam - could not verify (target family unknown)")) }
+                elseif ($fam -eq $TargetFamily) { $results.Add((New-BGPreflightResult 'Target cluster param group' 'PASS' "'$TargetClusterParameterGroupName' ($fam)")) }
+                else { $results.Add((New-BGPreflightResult 'Target cluster param group' 'FAIL' "'$TargetClusterParameterGroupName' belongs to family $fam, but the target version needs $TargetFamily")) }
+            } elseif ($rtcpg -and $rtcpg.Kind -eq 'NotFound') {
+                $results.Add((New-BGPreflightResult 'Target cluster param group' 'FAIL' "parameter group '$TargetClusterParameterGroupName' does not exist"))
+            } else {
+                $results.Add((New-BGPreflightResult 'Target cluster param group' 'WARN' "could not verify ($(if ($rtcpg) { $rtcpg.Kind } else { 'Unknown' }))"))
+            }
         }
 
         # Replication prerequisites in the target (Green) parameter group when it differs from source

@@ -63,6 +63,7 @@ function Select-RdsInstanceList {
     param([string]$Title = 'Select DB instance(s) (F5 = refresh)', [switch]$Single)
     $force = $false
     while ($true) {
+        [void](Update-RdsAndBGCacheParallel -Force:$force)
         $instances = @(Get-CachedRDSInstances -Force:$force | Where-Object { $_ })
         $force = $false
         if ($instances.Count -eq 0) {

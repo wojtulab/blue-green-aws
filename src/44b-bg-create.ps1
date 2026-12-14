@@ -81,30 +81,49 @@ function New-BGOsPatchBatch-Interactive {
 
         Write-Host "Reading the selected instances..." -ForegroundColor Cyan
         $names = [System.Collections.Generic.List[string]]::new()
-        try {
-            foreach ($bg in @(Get-BlueGreenDeployments -Force -ThrowOnError)) { if ($bg -and $bg.BlueGreenDeploymentName) { $names.Add([string]$bg.BlueGreenDeploymentName) } }
-        } catch {
-            Write-Host "Could not list existing Blue/Green deployments ($(Get-AwsErrorKind $_)) - AWS rejects a duplicate name." -ForegroundColor Yellow
+        $osArns = @{}
+        $preRes = Invoke-ParallelAwsRead -Specs @(
+            @{ Key = 'bgs';   Args = @('rds', 'describe-blue-green-deployments', '--profile', $global:AWSProfile) }
+            @{ Key = 'maint'; Args = @('rds', 'describe-pending-maintenance-actions', '--profile', $global:AWSProfile) }
+        ) -ThrottleLimit 2
+        if ($preRes['bgs'] -and $preRes['bgs'].Ok) {
+            $bgList = if ($preRes['bgs'].Data -and $preRes['bgs'].Data.BlueGreenDeployments) { @($preRes['bgs'].Data.BlueGreenDeployments) } else { @() }
+            foreach ($bg in $bgList) { if ($bg -and $bg.BlueGreenDeploymentName) { $names.Add([string]$bg.BlueGreenDeploymentName) } }
+        } else {
+            Write-Host "Could not list existing Blue/Green deployments ($(if ($preRes['bgs']) { $preRes['bgs'].Kind } else { 'Unknown' })) - AWS rejects a duplicate name." -ForegroundColor Yellow
         }
         # ponytail: one account-wide describe-pending-maintenance-actions; '?' when it fails (the deployments do not depend on it)
-        $osArns = @{}
-        try {
-            foreach ($m in @(Get-PendingMaintenanceFlat)) { if ($m -and $m.Action -eq 'system-update') { $osArns[[string]$m.ResourceArn] = $true } }
-        } catch { $osArns = $null }
+        if ($preRes['maint'] -and $preRes['maint'].Ok) {
+            $pmItems = if ($preRes['maint'].Data -and $preRes['maint'].Data.PendingMaintenanceActions) { @($preRes['maint'].Data.PendingMaintenanceActions) } else { @() }
+            foreach ($pm in $pmItems) {
+                if (-not $pm) { continue }
+                foreach ($d in @($pm.PendingMaintenanceActionDetails)) {
+                    if ($d -and [string]$d.Action -eq 'system-update') { $osArns[[string]$pm.ResourceIdentifier] = $true }
+                }
+            }
+        } else { $osArns = $null }
 
         $plans = [System.Collections.Generic.List[object]]::new()
         $skipped = [System.Collections.Generic.List[string]]::new()
+        $seenClusterPlan = @{}
         foreach ($inst in @($picked)) {
             $id = [string]$inst.DBInstanceIdentifier
             $rr = @(@($inst.ReadReplicaDBInstanceIdentifiers) | Where-Object { $_ })
             if ($rr.Count -gt 0) { $skipped.Add("$id - has Read Replica(s) $($rr -join ', '): use 'Create Blue/Green Deployment'"); continue }
             if ($inst.ReadReplicaSourceDBInstanceIdentifier) { $skipped.Add("$id - is a Read Replica of $($inst.ReadReplicaSourceDBInstanceIdentifier): use 'Create Blue/Green Deployment'"); continue }
+            $cidKey = if ("$($inst.Engine)" -like 'aurora*' -and $inst.DBClusterIdentifier) { [string]$inst.DBClusterIdentifier } else { '' }
+            if ($cidKey -and $seenClusterPlan.ContainsKey($cidKey)) {
+                $dup = $seenClusterPlan[$cidKey]
+                if ($null -ne $osArns -and $osArns[[string]$inst.DBInstanceArn]) { $dup.OsUpdate = 'pending' }
+                continue
+            }
             try { $plan = Initialize-BGCreatePlan -Instance $inst }
             catch { $skipped.Add("$id - could not read the details ($(Get-AwsErrorKind $_)): $($_.Exception.Message)"); continue }
             $os = if ($null -eq $osArns) { '?' } elseif ($osArns[[string]$inst.DBInstanceArn] -or $osArns[[string]$plan.SourceArn]) { 'pending' } else { 'none' }
             $dup = @($plans | Where-Object { $_.SourceArn -eq $plan.SourceArn })[0]
             if ($dup) {
                 if ($os -eq 'pending') { $dup.OsUpdate = 'pending' }
+                if ($cidKey) { $seenClusterPlan[$cidKey] = $dup }
                 continue
             }
             $plan | Add-Member -NotePropertyName OsUpdate -NotePropertyValue $os
@@ -112,6 +131,7 @@ function New-BGOsPatchBatch-Interactive {
             $plan.Name = Get-BGCreateFreeName -SourceId $plan.SourceId -Change $change -ExistingNames $names.ToArray()
             $names.Add($plan.Name)
             $plans.Add($plan)
+            if ($cidKey) { $seenClusterPlan[$cidKey] = $plan }
         }
 
         Show-Header

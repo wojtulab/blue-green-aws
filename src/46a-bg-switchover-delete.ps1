@@ -98,11 +98,40 @@ function Save-BGSwSwitchoverState {
     parts) and remembered for the deployment in this session. Returns the file path, or $null when it
     could not be written - then the switchover does not start.
     #>
-    param([string]$BGDeploymentId, [string]$SourceId, [string]$SourceType = 'db', [string]$TargetId = '', [string]$TargetType = 'db', [string]$PreSnapshot = '')
+    param(
+        [string]$BGDeploymentId, [string]$SourceId, [string]$SourceType = 'db',
+        [string]$TargetId = '', [string]$TargetType = 'db', [string]$PreSnapshot = '',
+        $SourceDetails = $null, $TargetDetails = $null, $ConnectionsBefore = $null, [switch]$HasConnectionsBefore
+    )
     try {
-        $src = Get-BGSwResourceDetails -Id $SourceId -Type $SourceType
+        $src = $SourceDetails; $tgt = $TargetDetails
+        $needSrc = ($null -eq $src)
+        $needTgt = ($TargetId -and $null -eq $tgt)
+        $needConn = (-not $HasConnectionsBefore)
+        $connVal = $ConnectionsBefore
+        $specs = New-Object System.Collections.Generic.List[object]
+        if ($needSrc) {
+            $sArgs = if ($SourceType -eq 'cluster') { @('rds', 'describe-db-clusters', '--db-cluster-identifier', $SourceId, '--profile', $global:AWSProfile) } else { @('rds', 'describe-db-instances', '--db-instance-identifier', $SourceId, '--profile', $global:AWSProfile) }
+            $specs.Add(@{ Key = 'src'; Args = $sArgs })
+        }
+        if ($needTgt) {
+            $tArgs = if ($TargetType -eq 'cluster') { @('rds', 'describe-db-clusters', '--db-cluster-identifier', $TargetId, '--profile', $global:AWSProfile) } else { @('rds', 'describe-db-instances', '--db-instance-identifier', $TargetId, '--profile', $global:AWSProfile) }
+            $specs.Add(@{ Key = 'tgt'; Args = $tArgs })
+        }
+        if ($needConn) {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $endT = (Get-Date).ToUniversalTime(); $startT = $endT.AddMinutes(-5)
+            $dim = if ($SourceType -eq 'cluster') { "Name=DBClusterIdentifier,Value=$SourceId" } else { "Name=DBInstanceIdentifier,Value=$SourceId" }
+            $specs.Add(@{ Key = 'conn'; Args = @('cloudwatch', 'get-metric-statistics', '--namespace', 'AWS/RDS', '--metric-name', 'DatabaseConnections', '--dimensions', $dim, '--start-time', $startT.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv), '--end-time', $endT.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv), '--period', '60', '--statistics', 'Maximum', '--profile', $global:AWSProfile) })
+        }
+        $pRes = if ($specs.Count -gt 0) { Invoke-ParallelAwsRead -Specs $specs.ToArray() -ThrottleLimit 3 } else { @{} }
+        if ($needSrc) { $src = if ($pRes['src'] -and $pRes['src'].Ok) { ConvertTo-BGSwResourceDetailObject -Raw $pRes['src'].Data -Type $SourceType } else { $null } }
         if (-not $src) { return $null }
-        $tgt = if ($TargetId) { Get-BGSwResourceDetails -Id $TargetId -Type $TargetType } else { $null }
+        if ($needTgt) { $tgt = if ($pRes['tgt'] -and $pRes['tgt'].Ok) { ConvertTo-BGSwResourceDetailObject -Raw $pRes['tgt'].Data -Type $TargetType } else { $null } }
+        if ($needConn -and $pRes['conn'] -and $pRes['conn'].Ok -and $pRes['conn'].Data) {
+            $pts = @(@($pRes['conn'].Data.Datapoints) | Where-Object { $null -ne $_ -and $null -ne $_.Maximum })
+            if ($pts.Count -gt 0) { $connVal = [double](($pts | Measure-Object -Property Maximum -Maximum).Maximum) }
+        }
         $dnsIps = @()
         if ($src.Endpoint -and $src.Endpoint -like '*.*') {
             try { $dnsIps = @([System.Net.Dns]::GetHostAddresses($src.Endpoint) | ForEach-Object { $_.IPAddressToString } | Sort-Object -Unique) } catch { $dnsIps = @() }
@@ -113,7 +142,7 @@ function Save-BGSwSwitchoverState {
             profile    = $global:AWSProfile
             preSnapshot = $PreSnapshot
             # DBA-17: connections of the old endpoint before the switchover (CloudWatch, max over 5 min; $null = no data)
-            connectionsBefore = (Get-BGSwMaxConnections -Id $SourceId -Type $SourceType -Minutes 5)
+            connectionsBefore = $connVal
             production = [ordered]@{ id = $SourceId; type = $SourceType; arn = $src.Arn; resourceId = $src.ResourceId; engine = $src.Engine; version = $src.EngineVersion; status = $src.Status; endpoint = $src.Endpoint; dnsIps = $dnsIps }
             green      = $(if ($tgt) { [ordered]@{ id = $TargetId; type = $TargetType; arn = $tgt.Arn; resourceId = $tgt.ResourceId; engine = $tgt.Engine; version = $tgt.EngineVersion; status = $tgt.Status } } else { $null })
         }
@@ -160,8 +189,23 @@ function Invoke-BGSwPostSwitchoverVerification {
         catch { & $add 'WARN' "Pre-switchover state file '$BaselinePath' could not be parsed: $($_.Exception.Message)" }
     }
 
-    try {
-        $p = Get-BGSwResourceDetails -Id $ProductionId -Type $ProductionType
+    # Parallel post-switchover reads: new production + old Blue + old Blue DatabaseConnections in 1 roundtrip
+    $vSpecs = New-Object System.Collections.Generic.List[object]
+    $pArgs = if ($ProductionType -eq 'cluster') { @('rds', 'describe-db-clusters', '--db-cluster-identifier', $ProductionId, '--profile', $global:AWSProfile) } else { @('rds', 'describe-db-instances', '--db-instance-identifier', $ProductionId, '--profile', $global:AWSProfile) }
+    $vSpecs.Add(@{ Key = 'prod'; Args = $pArgs })
+    if ($OldBlue) {
+        $oArgs = if ($OldBlue.Type -eq 'cluster') { @('rds', 'describe-db-clusters', '--db-cluster-identifier', [string]$OldBlue.Id, '--profile', $global:AWSProfile) } else { @('rds', 'describe-db-instances', '--db-instance-identifier', [string]$OldBlue.Id, '--profile', $global:AWSProfile) }
+        $vSpecs.Add(@{ Key = 'old'; Args = $oArgs })
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $endT = (Get-Date).ToUniversalTime(); $startT = $endT.AddMinutes(-5)
+        $dim = if ($OldBlue.Type -eq 'cluster') { "Name=DBClusterIdentifier,Value=$($OldBlue.Id)" } else { "Name=DBInstanceIdentifier,Value=$($OldBlue.Id)" }
+        $vSpecs.Add(@{ Key = 'conn'; Args = @('cloudwatch', 'get-metric-statistics', '--namespace', 'AWS/RDS', '--metric-name', 'DatabaseConnections', '--dimensions', $dim, '--start-time', $startT.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv), '--end-time', $endT.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv), '--period', '60', '--statistics', 'Maximum', '--profile', $global:AWSProfile) })
+    }
+    $vRes = Invoke-ParallelAwsRead -Specs $vSpecs.ToArray() -ThrottleLimit 3
+
+    $rp = $vRes['prod']
+    if ($rp -and ($rp.Ok -or $rp.Kind -eq 'NotFound')) {
+        $p = if ($rp.Ok) { ConvertTo-BGSwResourceDetailObject -Raw $rp.Data -Type $ProductionType } else { $null }
         if ($p) {
             $r.ProductionStatus = $p.Status
             $r.ProductionVersion = $p.EngineVersion
@@ -201,13 +245,14 @@ function Invoke-BGSwPostSwitchoverVerification {
         } else {
             & $add 'FAIL' "New production '$ProductionId' was NOT found"
         }
-    } catch {
-        & $add 'WARN' "New production '$ProductionId' could not be checked ($(Get-AwsErrorKind $_))"
+    } else {
+        & $add 'WARN' "New production '$ProductionId' could not be checked ($(if ($rp) { $rp.Kind } else { 'Unknown' }))"
     }
 
     if ($OldBlue) {
-        try {
-            $o = Get-BGSwResourceDetails -Id $OldBlue.Id -Type $OldBlue.Type
+        $ro = $vRes['old']
+        if ($ro -and ($ro.Ok -or $ro.Kind -eq 'NotFound')) {
+            $o = if ($ro.Ok) { ConvertTo-BGSwResourceDetailObject -Raw $ro.Data -Type $OldBlue.Type } else { $null }
             if ($o) {
                 $r.OldBlueExists = $true
                 $r.OldBlueStatus = $o.Status
@@ -216,11 +261,16 @@ function Invoke-BGSwPostSwitchoverVerification {
                 $r.OldBlueExists = $false
                 & $add 'WARN' "Old Blue '$($OldBlue.Id)' was not found"
             }
-        } catch {
-            & $add 'WARN' "Old Blue '$($OldBlue.Id)' could not be checked ($(Get-AwsErrorKind $_))"
+        } else {
+            & $add 'WARN' "Old Blue '$($OldBlue.Id)' could not be checked ($(if ($ro) { $ro.Kind } else { 'Unknown' }))"
         }
         if ($r.OldBlueExists -ne $false) {
-            $conn = Get-BGSwMaxConnections -Id $OldBlue.Id -Type $OldBlue.Type -Minutes 5
+            $conn = $null
+            $rc = $vRes['conn']
+            if ($rc -and $rc.Ok -and $rc.Data) {
+                $pts = @(@($rc.Data.Datapoints) | Where-Object { $null -ne $_ -and $null -ne $_.Maximum })
+                if ($pts.Count -gt 0) { $conn = [double](($pts | Measure-Object -Property Maximum -Maximum).Maximum) }
+            }
             $r.Connections = $conn
             if ($before -and $null -ne $before.connectionsBefore) {
                 $connBefore = $before.connectionsBefore
@@ -822,8 +872,8 @@ function Invoke-Switchover-Interactive {
         Read-Host "Press Enter to menu..." | Out-Null
         return
     }
-    $rows2 = @(Get-BGSwPreSwitchoverChecks -Deployment $fresh2.Deployment)
     $checkLagAfterSnap = ($wantPreSnap -and -not $global:DryRun)
+    $rows2 = @(Get-BGSwPreSwitchoverChecks -Deployment $fresh2.Deployment -SkipLag:(-not $checkLagAfterSnap))
     $newBlocking = @(Get-BGSwBlockingChecks -Rows $rows2 | Where-Object { ($checkLagAfterSnap -or $_.Id -ne 'lag') -and $firstBlockingIds -notcontains $_.Id })
     if ($newBlocking.Count -gt 0) {
         Write-Host "  Checks changed since the first look - the switchover was NOT started:" -ForegroundColor Red
@@ -832,7 +882,10 @@ function Invoke-Switchover-Interactive {
         return
     }
 
-    $statePath = Save-BGSwSwitchoverState -BGDeploymentId $bgId -SourceId $sourceId -SourceType $roles.Source.Type -TargetId $targetId -TargetType $roles.Target.Type -PreSnapshot $preSnap
+    $verRow2 = @($rows2 | Where-Object { $_.Id -eq 'versions' })[0]
+    $srcDet2 = if ($verRow2 -and $verRow2.Data) { $verRow2.Data.SourceDetails } else { $null }
+    $tgtDet2 = if ($verRow2 -and $verRow2.Data) { $verRow2.Data.TargetDetails } else { $null }
+    $statePath = Save-BGSwSwitchoverState -BGDeploymentId $bgId -SourceId $sourceId -SourceType $roles.Source.Type -TargetId $targetId -TargetType $roles.Target.Type -PreSnapshot $preSnap -SourceDetails $srcDet2 -TargetDetails $tgtDet2
     if (-not $statePath) {
         Write-Host "  The state before the switchover could not be saved (logs folder) - the switchover was NOT started." -ForegroundColor Red
         Read-Host "Press Enter to menu..." | Out-Null

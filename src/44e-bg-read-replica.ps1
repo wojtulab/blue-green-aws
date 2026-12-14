@@ -101,26 +101,34 @@ function global:Invoke-BGCreateReadReplicaPreStep {
 
     $fetched = New-Object System.Collections.Generic.List[object]
     $hasDiffVpcOrCross = $false
-    foreach ($ref in $rawRefs) {
-        $parsed = Resolve-BGReadReplicaRef -Ref ([string]$ref) -PrimaryRegion $primaryRegion
-        $dArgs = @('rds', 'describe-db-instances', '--db-instance-identifier', $parsed.ReplicaId, '--profile', $global:AWSProfile)
-        if ($parsed.Region) { $dArgs += @('--region', $parsed.Region) }
+    $parsedRefs = @($rawRefs | ForEach-Object { Resolve-BGReadReplicaRef -Ref ([string]$_) -PrimaryRegion $primaryRegion })
+    $rrSpecs = New-Object System.Collections.Generic.List[object]
+    for ($idx = 0; $idx -lt $parsedRefs.Count; $idx++) {
+        $pr = $parsedRefs[$idx]
+        $dArgs = @('rds', 'describe-db-instances', '--db-instance-identifier', $pr.ReplicaId, '--profile', $global:AWSProfile)
+        if ($pr.Region) { $dArgs += @('--region', $pr.Region) }
+        $rrSpecs.Add(@{ Key = "rr$idx"; Args = $dArgs })
+    }
+    $rrResMap = Invoke-ParallelAwsRead -Specs $rrSpecs.ToArray() -ThrottleLimit 6
+    for ($idx = 0; $idx -lt $parsedRefs.Count; $idx++) {
+        $parsed = $parsedRefs[$idx]
+        $rrRes = $rrResMap["rr$idx"]
         $rrInst = $null
         $rrTags = @()
-        try {
-            $resp = Invoke-AwsJson -Arguments $dArgs
-            if ($resp -and $resp.DBInstances) { $rrInst = @($resp.DBInstances)[0] }
-        } catch {
-            Write-Host "  ERROR: Could not describe Read Replica '$($parsed.ReplicaId)' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
+        if (-not $rrRes -or -not $rrRes.Ok) {
+            Write-Host "  ERROR: Could not describe Read Replica '$($parsed.ReplicaId)' ($(if ($rrRes) { $rrRes.Kind } else { 'Unknown' })): $(if ($rrRes) { $rrRes.Error } else { 'describe failed' })" -ForegroundColor Red
             Read-Host 'Press Enter to cancel...' | Out-Null
             return [PSCustomObject]@{ Action = 'Cancel'; StatePaths = @(); RefreshedSource = $SourceInstance }
         }
+        if ($rrRes.Data -and $rrRes.Data.DBInstances) { $rrInst = @($rrRes.Data.DBInstances)[0] }
         if (-not $rrInst) {
             Write-Host "  ERROR: Read Replica '$($parsed.ReplicaId)' was not returned by AWS." -ForegroundColor Red
             Read-Host 'Press Enter to cancel...' | Out-Null
             return [PSCustomObject]@{ Action = 'Cancel'; StatePaths = @(); RefreshedSource = $SourceInstance }
         }
-        if ($rrInst.DBInstanceArn) {
+        if ($null -ne $rrInst.PSObject.Properties['TagList'] -and @($rrInst.TagList).Count -gt 0) {
+            $rrTags = @($rrInst.TagList)
+        } elseif ($rrInst.DBInstanceArn -and $null -eq $rrInst.PSObject.Properties['TagList']) {
             $tArgs = @('rds', 'list-tags-for-resource', '--resource-name', [string]$rrInst.DBInstanceArn, '--profile', $global:AWSProfile)
             if ($parsed.Region) { $tArgs += @('--region', $parsed.Region) }
             try {

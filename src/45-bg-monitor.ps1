@@ -142,12 +142,12 @@ function Get-BGSwLagInfo {
     -FreshSeconds, DBA-6: 300 s) may be trusted for a decision. Returns Value (seconds, may be negative),
     AgeSeconds, Fresh, HasData, IsAurora, Text, and Error (CloudWatch error text, if any).
     #>
-    param([Parameter(Mandatory = $true)]$Deployment, [int]$LookbackMinutes = 10, [int]$FreshSeconds = 300)
+    param([Parameter(Mandatory = $true)]$Deployment, [int]$LookbackMinutes = 10, [int]$FreshSeconds = 300, [string]$TargetEngine = '')
     $roles = Get-BGSwDeploymentRoles -Deployment $Deployment
     $tgt = $roles.Target
     $isAurora = ($tgt.Type -eq 'cluster')
-    $engine = ''
-    if ($tgt.Id) {
+    $engine = $TargetEngine
+    if (-not $engine -and $tgt.Id) {
         try { $det = Get-BGSwResourceDetails -Id $tgt.Id -Type $tgt.Type; if ($det) { $engine = [string]$det.Engine } } catch { $engine = '' }
     }
     $metric = Get-BGLagMetric -Type $tgt.Type -Engine $engine -Id $tgt.Id
@@ -399,7 +399,40 @@ function Monitor-BGStatus-Interactive {
             $status = [string]$bg.Status
             $roles = Get-BGSwDeploymentRoles -Deployment $bg
             $greenNotReady = $null
-            if ($status -eq 'AVAILABLE') { $greenNotReady = Get-BGSwGreenNotReady -Deployment $bg }
+            $tgtEngineForLag = ''
+            # Pre-populate source/target engine details in parallel on first render (and reuse target details for AVAILABLE readiness + lag)
+            $srcKey = "$($roles.Source.Type)|$($roles.Source.Id)"
+            $tgtKey = "$($roles.Target.Type)|$($roles.Target.Id)"
+            $needSrcDet = ($roles.Source.Id -and -not $engineCache.ContainsKey($srcKey))
+            $needTgtDet = ($roles.Target.Id -and (($status -eq 'AVAILABLE' -and $roles.Target.Type -ne 'cluster') -or -not $engineCache.ContainsKey($tgtKey)))
+            if ($needSrcDet -or $needTgtDet) {
+                $monItems = New-Object System.Collections.Generic.List[object]
+                if ($needSrcDet) { $monItems.Add(@{ Key = 'src'; Id = $roles.Source.Id; Type = $roles.Source.Type }) }
+                if ($needTgtDet) { $monItems.Add(@{ Key = 'tgt'; Id = $roles.Target.Id; Type = $roles.Target.Type }) }
+                $monDet = Get-BGSwResourceDetailsBatch -Items $monItems.ToArray() -ThrottleLimit 2
+                if ($needSrcDet) {
+                    $rs = $monDet['src']
+                    $engineCache[$srcKey] = if ($rs -and $rs.Ok) { if ($rs.Details) { "[$($rs.Details.Engine) $($rs.Details.EngineVersion)]" } else { '[not found]' } } else { '[?]' }
+                }
+                if ($needTgtDet) {
+                    $rt = $monDet['tgt']
+                    if ($rt -and $rt.Ok -and $rt.Details) {
+                        $engineCache[$tgtKey] = "[$($rt.Details.Engine) $($rt.Details.EngineVersion)]"
+                        $tgtEngineForLag = [string]$rt.Details.Engine
+                        if ($status -eq 'AVAILABLE' -and $roles.Target.Type -ne 'cluster' -and $rt.Details.Status -ne 'available') {
+                            $greenNotReady = "$($rt.Details.Id): $($rt.Details.Status)"
+                        }
+                    } elseif ($rt -and $rt.Ok) {
+                        $engineCache[$tgtKey] = '[not found]'
+                        if ($status -eq 'AVAILABLE' -and $roles.Target.Type -ne 'cluster') { $greenNotReady = 'green instance not returned' }
+                    } else {
+                        $engineCache[$tgtKey] = '[?]'
+                        if ($status -eq 'AVAILABLE' -and $roles.Target.Type -ne 'cluster') { $greenNotReady = "green readiness check failed: $(if ($rt) { $rt.Error } else { 'unknown' })" }
+                    }
+                }
+            }
+            if ($status -eq 'AVAILABLE' -and $roles.Target.Type -eq 'cluster') { $greenNotReady = Get-BGSwGreenNotReady -Deployment $bg }
+            if (-not $tgtEngineForLag -and $engineCache.ContainsKey($tgtKey) -and $engineCache[$tgtKey] -match '^\[([^\s\]]+)') { $tgtEngineForLag = $Matches[1] }
 
             # --- Replica lag (green side, only meaningful before the switchover) ---
             if ($status -eq 'PROVISIONING') { $lagText = 'N/A (provisioning)'; $lagColor = 'DarkGray' }
@@ -409,7 +442,7 @@ function Monitor-BGStatus-Interactive {
                 # each new reading is also appended to logs\lag_<deployment>.jsonl (DBA-6 history)
                 $lagKey = [string]$bg.BlueGreenDeploymentIdentifier
                 if (-not $script:BGMonLag -or $script:BGMonLag.Key -ne $lagKey -or ((Get-Date) - $script:BGMonLag.Time).TotalSeconds -ge 60) {
-                    $script:BGMonLag = @{ Key = $lagKey; Time = (Get-Date); Lag = (Get-BGSwLagInfo -Deployment $bg) }
+                    $script:BGMonLag = @{ Key = $lagKey; Time = (Get-Date); Lag = (Get-BGSwLagInfo -Deployment $bg -TargetEngine $tgtEngineForLag) }
                     Add-BGSwLagSample -BGDeploymentId $lagKey -Lag $script:BGMonLag.Lag
                 }
                 $lag = $script:BGMonLag.Lag

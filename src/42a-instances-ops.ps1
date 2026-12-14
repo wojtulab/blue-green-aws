@@ -5,7 +5,7 @@
 
     Show-Header
     Write-Host "Checking the current state of the selected instances..." -ForegroundColor DarkGray
-    $fresh = Get-InstOpsFreshInstances
+    $fresh = Get-InstOpsFreshInstances -MaxCacheAgeSeconds 5
 
     $results = New-Object System.Collections.Generic.List[object]
     $instTargets = New-Object System.Collections.Generic.List[string]
@@ -83,8 +83,15 @@ function Stop-RDS-Interactive {
 
     Show-Header
     Write-Host "Checking the current state of the selected instances..." -ForegroundColor DarkGray
-    $fresh = Get-InstOpsFreshInstances
-    $bgm = Get-InstOpsBlueGreenMembership
+    $instFresh = ($null -ne $global:RDSInstancesCache -and $global:RDSInstancesCacheTime -and $global:RDSInstancesCacheKey -eq (Get-SessionCacheKey) -and ((Get-Date) - $global:RDSInstancesCacheTime).TotalSeconds -lt 5)
+    if ($instFresh) {
+        $fresh = Get-InstOpsFreshInstances -MaxCacheAgeSeconds 5
+        $bgm = Get-InstOpsBlueGreenMembership
+    } else {
+        $par = Update-RdsAndBGCacheParallel -Force
+        $fresh = Get-InstOpsFreshInstances -MaxCacheAgeSeconds $(if ($par.InstancesOk) { 15 } else { 0 })
+        $bgm = Get-InstOpsBlueGreenMembership -UseFreshCache:$par.BGDeploymentsOk
+    }
     if (-not $bgm.Ok) {
         Write-Host "WARNING: Blue/Green deployments could not be read ($($bgm.Error))." -ForegroundColor Yellow
         if (-not (Read-InstOpsYesNo -Prompt "Continue WITHOUT the Blue/Green membership check? (y/N)" -Default $false)) {

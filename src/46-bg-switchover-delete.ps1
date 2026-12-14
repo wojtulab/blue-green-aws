@@ -200,12 +200,14 @@ function Remove-BGSwMember {
         [string]$Type = 'db',
         [string]$FinalSnapshotId,
         [string]$DeleteDeploymentId,
-        [string]$DeploymentStatus = 'SWITCHOVER_COMPLETED'
+        [string]$DeploymentStatus = 'SWITCHOVER_COMPLETED',
+        [switch]$StartIfStoppedProtected,
+        $Details = $null
     )
     $isCluster = ($Type -eq 'cluster')
     $out = [PSCustomObject]@{ Ok = $false; Message = ''; DeploymentDeleted = $false }
     try {
-        $d = Get-BGSwResourceDetails -Id $Id -Type $Type
+        $d = if ($Details) { $Details } else { Get-BGSwResourceDetails -Id $Id -Type $Type }
     } catch {
         $out.Message = "Could not read '$Id' ($(Get-AwsErrorKind $_)): $($_.Exception.Message) - nothing deleted."
         return $out
@@ -216,8 +218,9 @@ function Remove-BGSwMember {
         return $out
     }
     if ($d.Status -eq 'deleting') { $out.Ok = $true; $out.Message = "'$Id' is already being deleted."; return $out }
-    if ($d.DeletionProtection -and $d.Status -eq 'stopped') {
-        # DBA-13: RDS does not change protection of a stopped database. The tool never starts it by itself.
+    $needsStart = ($d.DeletionProtection -and ($d.Status -eq 'stopped' -or ($StartIfStoppedProtected -and $d.Status -eq 'starting')))
+    if ($needsStart -and -not $StartIfStoppedProtected) {
+        # DBA-13: RDS does not change protection of a stopped database. Never started without explicit opt-in.
         $out.Message = "'$Id' is stopped with deletion protection ON. Start it (start-db-$(if ($isCluster) { 'cluster' } else { 'instance' })), wait until it is available, then delete again - nothing deleted."
         return $out
     }
@@ -241,6 +244,9 @@ function Remove-BGSwMember {
             $failure = "the Blue/Green deployment resource could not be deleted, so '$Id' was not deleted either"
         }
     }
+
+    # If old Blue is stopped/starting with DeletionProtection ON (and operator approved), start + wait for available first.
+    if (-not $failure -and $needsStart) { $failure = Start-BGSwMemberForUnprotect -Id $Id -Type $Type -CurrentStatus $d.Status }
 
     # DBA-15: protection is switched off only now, right before the delete, and switched back on if the delete fails.
     $disabled = $false
@@ -337,10 +343,19 @@ function Test-BGSwNotProduction {
     Returns $null when the candidate may be deleted, otherwise the reason. Unreadable or unidentified = refusal.
     #>
     param([Parameter(Mandatory = $true)]$Candidate, [Parameter(Mandatory = $true)]$Production,
-          [string]$BGDeploymentId = '', [ValidateSet('old', 'green')][string]$Role = 'old')
+          [string]$BGDeploymentId = '', [ValidateSet('old', 'green')][string]$Role = 'old',
+          $CandidateDetails = $null, $ProductionDetails = $null)
     try {
-        $c = Get-BGSwResourceDetails -Id $Candidate.Id -Type $Candidate.Type
-        $p = Get-BGSwResourceDetails -Id $Production.Id -Type $Production.Type
+        $c = $CandidateDetails; $p = $ProductionDetails
+        if (-not $c -and -not $p) {
+            $batch = Get-BGSwResourceDetailsBatch -Items @(@{ Key = 'c'; Id = $Candidate.Id; Type = $Candidate.Type }, @{ Key = 'p'; Id = $Production.Id; Type = $Production.Type })
+            if (-not $batch['c'].Ok) { return "could not read the resources ($($batch['c'].Kind))" }
+            if (-not $batch['p'].Ok) { return "could not read the resources ($($batch['p'].Kind))" }
+            $c = $batch['c'].Details; $p = $batch['p'].Details
+        } else {
+            if (-not $c) { $c = Get-BGSwResourceDetails -Id $Candidate.Id -Type $Candidate.Type }
+            if (-not $p) { $p = Get-BGSwResourceDetails -Id $Production.Id -Type $Production.Type }
+        }
     } catch {
         return "could not read the resources ($(Get-AwsErrorKind $_))"
     }
@@ -370,95 +385,83 @@ function Invoke-BGSwDeleteOldBlue {
     Blue with ONE delete call that takes the final snapshot itself. Returns $true when the delete of the
     old Blue was initiated.
     #>
-    # -Confirmed / -FinalSnapshot keep|skip (batch delete): no questions; inside the protection window = refused.
-    param([Parameter(Mandatory = $true)][string]$BGDeploymentId, [Parameter(Mandatory = $true)]$Roles, [ValidateSet('', 'keep', 'skip')][string]$FinalSnapshot = '', [switch]$Confirmed)
+    # -Confirmed / -FinalSnapshot keep|skip (batch delete): no questions; inside the protection window = refused unless -AllowProtectionWindowOverride.
+    param(
+        [Parameter(Mandatory = $true)][string]$BGDeploymentId,
+        [Parameter(Mandatory = $true)]$Roles,
+        [ValidateSet('', 'keep', 'skip')][string]$FinalSnapshot = '',
+        [switch]$Confirmed,
+        [switch]$AllowProtectionWindowOverride,
+        [switch]$StartStoppedProtected,
+        $PrefetchedOldDetails = $null,
+        $PrefetchedProdDetails = $null,
+        [switch]$SkipDeploymentDelete
+    )
     $old = $Roles.Other
     $prod = $Roles.Production
     if (-not $Roles.SwitchedOver -or -not $Roles.RolesCertain -or [string]::IsNullOrWhiteSpace($old.Id) -or $old.Id -ieq $prod.Id) {
         Write-Host "  REFUSED: there is no verified old Blue (status $($Roles.Status)) - nothing deleted." -ForegroundColor Red
         return $false
     }
-    try {
-        $d = Get-BGSwResourceDetails -Id $old.Id -Type $old.Type
-    } catch {
-        Write-Host "  Cannot read the old Blue '$($old.Id)' ($(Get-AwsErrorKind $_)): $($_.Exception.Message) - nothing deleted." -ForegroundColor Red
-        return $false
+    $d = $PrefetchedOldDetails; $pDet = $PrefetchedProdDetails
+    if (-not $d -or -not $pDet) {
+        $detBatch = Get-BGSwResourceDetailsBatch -Items @(
+            @{ Key = 'old'; Id = $old.Id; Type = $old.Type },
+            @{ Key = 'prod'; Id = $prod.Id; Type = $prod.Type }
+        )
+        if (-not $d) {
+            if (-not $detBatch['old'].Ok) { Write-Host "  Cannot read the old Blue '$($old.Id)' ($($detBatch['old'].Kind)): $($detBatch['old'].Error) - nothing deleted." -ForegroundColor Red; return $false }
+            $d = $detBatch['old'].Details
+        }
+        if (-not $pDet -and $detBatch['prod'].Ok) { $pDet = $detBatch['prod'].Details }
     }
-    if (-not $d) {
-        Write-Host "  The old Blue '$($old.Id)' no longer exists - nothing to delete (the deployment resource can be deleted on its own)." -ForegroundColor Yellow
-        return $false
-    }
+    if (-not $d) { Write-Host "  The old Blue '$($old.Id)' no longer exists - nothing to delete (the deployment resource can be deleted on its own)." -ForegroundColor Yellow; return $false }
     # W-5 check 1: the deployment is read again right before the delete - status and roles must still be the shown ones
-    $fresh = Get-BGSwDeploymentFresh -Identifier $BGDeploymentId -Attempts 2 -DelaySeconds 3
-    if (-not $fresh.Ok) {
-        Write-Host "  REFUSED: the deployment could not be re-read before the delete - nothing deleted." -ForegroundColor Red
-        return $false
-    }
-    # Deployment already gone (resource deleted earlier): no roles to compare; the resource-id check below still applies
-    if ($null -ne $fresh.Deployment) {
-        $again = Get-BGSwDeploymentRoles -Deployment $fresh.Deployment
-        if ([string]$again.Status -ne [string]$Roles.Status -or -not $again.SwitchedOver -or $again.Other.Id -ne $old.Id) {
-            Write-Host "  REFUSED: the deployment changed since it was shown (now $($again.Status)) - nothing deleted." -ForegroundColor Red
-            return $false
+    if (-not $SkipDeploymentDelete) {
+        $fresh = Get-BGSwDeploymentFresh -Identifier $BGDeploymentId -Attempts 2 -DelaySeconds 3
+        if (-not $fresh.Ok) { Write-Host "  REFUSED: the deployment could not be re-read before the delete - nothing deleted." -ForegroundColor Red; return $false }
+        if ($null -ne $fresh.Deployment) {
+            $again = Get-BGSwDeploymentRoles -Deployment $fresh.Deployment
+            if ([string]$again.Status -ne [string]$Roles.Status -or -not $again.SwitchedOver -or $again.Other.Id -ne $old.Id) {
+                Write-Host "  REFUSED: the deployment changed since it was shown (now $($again.Status)) - nothing deleted." -ForegroundColor Red; return $false
+            }
         }
     }
     # W-5 check 2 / BG-5: the old Blue is the production that was saved before the switchover (resource id)
-    $notProd = Test-BGSwNotProduction -Candidate $old -Production $prod -BGDeploymentId $BGDeploymentId -Role old
-    if ($notProd) {
-        Write-Host "  REFUSED: $notProd - nothing deleted." -ForegroundColor Red
-        return $false
-    }
+    $notProd = Test-BGSwNotProduction -Candidate $old -Production $prod -BGDeploymentId $BGDeploymentId -Role old -CandidateDetails $d -ProductionDetails $pDet
+    if ($notProd) { Write-Host "  REFUSED: $notProd - nothing deleted." -ForegroundColor Red; return $false }
 
     Write-Host ""
     Write-Host "  OLD BLUE to delete : $($old.Id) ($($old.Label)) - status $($d.Status), $($d.Engine) $($d.EngineVersion), deletion protection $(if ($d.DeletionProtection) { 'ON' } else { 'off' })" -ForegroundColor Yellow
     if (@($d.Members).Count -gt 0) { Write-Host "  Cluster instances  : $(@($d.Members) -join ', ')" -ForegroundColor Yellow }
     Write-Host "  PRODUCTION         : $($prod.Id) - not touched" -ForegroundColor Green
 
-    if ($d.DeletionProtection -and $d.Status -eq 'stopped') {
-        # DBA-13: AWS cannot disable DeletionProtection on a stopped database; fail fast before snapshot/confirmation prompts.
-        $startCmd = if ($old.Type -eq 'cluster') { 'start-db-cluster' } else { 'start-db-instance' }
-        Write-Host "  Cannot delete '$($old.Id)': database is 'stopped' with Deletion Protection ON." -ForegroundColor Red
-        Write-Host "  Start it first ('Start Instance(s)' / $startCmd), wait until 'available', then delete again." -ForegroundColor Yellow
-        return $false
-    }
+    $doStart = [bool]$StartStoppedProtected
     if ($d.Status -eq 'stopping') {
-        if ($global:DryRun) {
-            Write-Host "  [DRY-RUN] '$($old.Id)' is stopping - a real run waits until it is stopped." -ForegroundColor Magenta
-        } else {
+        if ($global:DryRun) { Write-Host "  [DRY-RUN] '$($old.Id)' is stopping - a real run waits until it is stopped." -ForegroundColor Magenta }
+        else {
             Write-Host "  '$($old.Id)' is stopping - waiting until stopped (up to 20 min, ESC = cancel)..." -ForegroundColor Cyan
-            if (-not (Wait-BGSwResourceStatus -Id $old.Id -Type $old.Type -Status 'stopped' -TimeoutSeconds 1200)) {
-                Write-Host "  Cancelled - '$($old.Id)' is not stopped yet. Nothing deleted." -ForegroundColor Yellow
-                return $false
-            }
-            if ($d.DeletionProtection) {
-                $startCmd = if ($old.Type -eq 'cluster') { 'start-db-cluster' } else { 'start-db-instance' }
-                Write-Host "  Cannot delete '$($old.Id)': database is now 'stopped' with Deletion Protection ON." -ForegroundColor Red
-                Write-Host "  Start it first ('Start Instance(s)' / $startCmd), wait until 'available', then delete again." -ForegroundColor Yellow
-                return $false
-            }
+            if (-not (Wait-BGSwResourceStatus -Id $old.Id -Type $old.Type -Status 'stopped' -TimeoutSeconds 1200)) { Write-Host "  Cancelled - '$($old.Id)' is not stopped yet. Nothing deleted." -ForegroundColor Yellow; return $false }
+            $d.Status = 'stopped'
         }
     }
-
-    $window = Get-BGSwProtectionWindow -Arn $d.Arn
-    if ($Confirmed -and $window.Protected) { Write-Host "  REFUSED: '$($old.Id)' is inside the $($window.Hours) h protection window - delete it on its own. Nothing deleted." -ForegroundColor Red; return $false }
-    if (-not (Confirm-BGSwProtectionWindow -Id $old.Id -Window $window)) {
-        Write-Host "  Cancelled - nothing deleted." -ForegroundColor Yellow
-        return $false
+    if ($d.DeletionProtection -and $d.Status -eq 'stopped') {
+        $doStart = Resolve-BGSwOldBlueDeleteStart -Id $old.Id -Type $old.Type -Confirmed:$Confirmed -StartStoppedProtected:$StartStoppedProtected
+        if (-not $doStart) { return $false }
     }
+
+    $window = Get-BGSwProtectionWindow -Arn $d.Arn -TagList $d.TagList -HasTagList:([bool]$d.HasTagList) -BGDeploymentId $BGDeploymentId
+    if ($Confirmed -and $window.Protected -and -not $AllowProtectionWindowOverride) { Write-Host "  REFUSED: '$($old.Id)' is inside the $($window.Hours) h protection window - delete it on its own. Nothing deleted." -ForegroundColor Red; return $false }
+    if (-not $Confirmed -and -not (Confirm-BGSwProtectionWindow -Id $old.Id -Window $window)) { Write-Host "  Cancelled - nothing deleted." -ForegroundColor Yellow; return $false }
 
     $choice = if ($FinalSnapshot) { [PSCustomObject]@{ Proceed = -not ($FinalSnapshot -eq 'keep' -and $d.IsReadReplica); SnapshotId = $(if ($FinalSnapshot -eq 'keep') { New-BGSwFinalSnapshotId -Id $old.Id }) } } else { Read-BGSwFinalSnapshotChoice -Id $old.Id -Type $old.Type -Details $d }
-    if (-not $choice.Proceed) {
-        Write-Host "  Cancelled - nothing deleted." -ForegroundColor Yellow
-        return $false
-    }
+    if (-not $choice.Proceed) { Write-Host "  Cancelled - nothing deleted." -ForegroundColor Yellow; return $false }
     Show-RdsPlannedCommand -Arguments (Get-RdsDeleteArguments -Kind ([string]$old.Type) -Id $old.Id -FinalSnapshotId $choice.SnapshotId) -Label 'Delete command (old Blue)'
-    if (-not $Confirmed -and -not (Confirm-CriticalAction -Action 'DELETE' -Resources @($old.Id) -RequireResourceName)) {
-        Write-Host "  Cancelled - nothing deleted." -ForegroundColor Yellow
-        return $false
-    }
+    if (-not $Confirmed -and -not (Confirm-CriticalAction -Action 'DELETE' -Resources @($old.Id) -RequireResourceName)) { Write-Host "  Cancelled - nothing deleted." -ForegroundColor Yellow; return $false }
 
     Write-Host ""
-    $r = Remove-BGSwMember -Id $old.Id -Type $old.Type -FinalSnapshotId $choice.SnapshotId -DeleteDeploymentId $BGDeploymentId -DeploymentStatus $Roles.Status
+    $delBgArg = if ($SkipDeploymentDelete) { '' } else { $BGDeploymentId }
+    $r = Remove-BGSwMember -Id $old.Id -Type $old.Type -FinalSnapshotId $choice.SnapshotId -DeleteDeploymentId $delBgArg -DeploymentStatus $Roles.Status -StartIfStoppedProtected:$doStart -Details $d
     $color = if ($r.Ok) { 'Green' } else { 'Red' }
     Write-Host "  $($r.Message)" -ForegroundColor $color
     if (-not $r.Ok -and $r.DeploymentDeleted) {
@@ -941,38 +944,38 @@ function Wait-BGSwSwitchoverCompletion {
             $remaining = [math]::Max(0, $budget - $elapsed)
             $tickTag = "[{0} / -{1}]" -f (Format-BGSwDuration $elapsed), (Format-BGSwDuration $remaining)
             $authProblem = $null
+            $pollMap = if (-not $Fetch -and $pending.Count -gt 1) { Get-BGSwDeploymentsByIdParallel -Ids @($pending | ForEach-Object { $_.BGId }) } else { $null }
             foreach ($it in $pending) {
                 $dep = $null
-                try {
-                    if ($Fetch) { $dep = & $Fetch $it.BGId } else { $dep = Get-BlueGreenDeployment -Identifier $it.BGId }
-                } catch {
-                    $kind = Get-AwsErrorKind $_
-                    if ($kind -eq 'Auth' -or $kind -eq 'AccessDenied') { $authProblem = $kind; break }
-                    $it.PollErrors = $it.PollErrors + 1
-                    Write-Log "Switchover poll error ($($it.BGName)): $kind" -NoConsole
-                    Write-Host "  $tickTag $($it.BGName): poll error ($kind) - retrying" -ForegroundColor DarkYellow
-                    continue
+                if ($pollMap) {
+                    $pr = $pollMap[$it.BGId]
+                    if (-not $pr -or -not $pr.Ok) {
+                        $kind = if ($pr) { $pr.Kind } else { 'Unknown' }
+                        if ($kind -eq 'Auth' -or $kind -eq 'AccessDenied') { $authProblem = $kind; break }
+                        $it.PollErrors = $it.PollErrors + 1; Write-Log "Switchover poll error ($($it.BGName)): $kind" -NoConsole
+                        Write-Host "  $tickTag $($it.BGName): poll error ($kind) - retrying" -ForegroundColor DarkYellow; continue
+                    }
+                    $dep = $pr.Deployment
+                } else {
+                    try { $dep = if ($Fetch) { & $Fetch $it.BGId } else { Get-BlueGreenDeployment -Identifier $it.BGId } } catch {
+                        $kind = Get-AwsErrorKind $_
+                        if ($kind -eq 'Auth' -or $kind -eq 'AccessDenied') { $authProblem = $kind; break }
+                        $it.PollErrors = $it.PollErrors + 1; Write-Log "Switchover poll error ($($it.BGName)): $kind" -NoConsole
+                        Write-Host "  $tickTag $($it.BGName): poll error ($kind) - retrying" -ForegroundColor DarkYellow; continue
+                    }
                 }
                 $it.PollErrors = 0
                 $v = Get-BGSwSwitchoverPollVerdict -Deployment $dep -SeenInProgress $it.SeenInProgress -ElapsedSeconds $elapsed -TimeoutSeconds $TimeoutSeconds
-                $it.SeenInProgress = $v.SeenInProgress
-                $it.LastStatus = $v.Status
+                $it.SeenInProgress = $v.SeenInProgress; $it.LastStatus = $v.Status
                 $members = ""
                 if ($dep) {
                     $sd = @(@($dep.SwitchoverDetails) | Where-Object { $null -ne $_ })
-                    if ($sd.Count -gt 0) {
-                        $doneCount = @($sd | Where-Object { $_.Status -eq 'SWITCHOVER_COMPLETED' }).Count
-                        $members = " ($doneCount/$($sd.Count))"
-                    }
+                    if ($sd.Count -gt 0) { $members = " ($(@($sd | Where-Object { $_.Status -eq 'SWITCHOVER_COMPLETED' }).Count)/$($sd.Count))" }
                 }
                 $shown = if ($v.Status) { $v.Status } else { 'GONE' }
                 Write-Log "Switchover poll $tickTag $($it.BGName): $shown$members" -NoConsole
                 Write-Host "  $tickTag $($it.BGName): $shown$members" -ForegroundColor (Get-BGSwStatusColor $v.Status)
-                if ($v.Verdict -ne 'IN_PROGRESS') {
-                    $it.FinalStatus = $v.Verdict
-                    $it.StatusDetails = $v.Detail
-                    $it.LastDeployment = $dep
-                }
+                if ($v.Verdict -ne 'IN_PROGRESS') { $it.FinalStatus = $v.Verdict; $it.StatusDetails = $v.Detail; $it.LastDeployment = $dep }
             }
             if ($authProblem) {
                 # Expired / missing credentials: polling on would only repeat the login prompt every 15 s.

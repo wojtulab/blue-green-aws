@@ -18,9 +18,14 @@
     $lagRetryDelay = 5
     $retrySet = $null
 
-    # --- Pre-check (fresh status / tasks / replica lag) - a failing deployment is excluded ---
+    # --- Pre-check (fresh status / tasks / replica lag, fetched in parallel across the batch) ---
+    Write-Host "Checking $($picked.Count) selected deployment(s)..." -ForegroundColor Cyan
     $maxLagRetries = 3
     $candidates = @()
+    $bgPreMap = Get-BGSwDeploymentsByIdParallel -Ids @($picked | ForEach-Object { [string]$_.BlueGreenDeploymentIdentifier })
+    # Pre-fetch source & target details + account-wide pending maintenance in parallel for eligible deployments
+    $preDetItems = New-Object System.Collections.Generic.List[object]
+    $preEntries = New-Object System.Collections.Generic.List[object]
     foreach ($p in $picked) {
         $c = [PSCustomObject]@{
             BGId = [string]$p.BlueGreenDeploymentIdentifier; BGName = [string]$p.BlueGreenDeploymentName
@@ -30,57 +35,107 @@
             FirstBlockingIds = @(); Checks = @()
         }
         $candidates += $c
-        $fetch = Get-BGSwDeploymentFresh -Identifier $c.BGId -Attempts 2 -DelaySeconds 3
-        if (-not $fetch.Ok) { $c.FailReason = "could not read the deployment ($($fetch.Kind))"; continue }
-        if ($null -eq $fetch.Deployment) { $c.FailReason = "the deployment no longer exists"; continue }
-        $bgObj = $fetch.Deployment
+        $rBg = $bgPreMap[$c.BGId]
+        $bgObj = $null
+        if ($rBg -and $rBg.Ok) { $bgObj = $rBg.Deployment }
+        else {
+            $fetch = Get-BGSwDeploymentFresh -Identifier $c.BGId -Attempts 2 -DelaySeconds 3
+            if (-not $fetch.Ok) { $c.FailReason = "could not read the deployment ($($fetch.Kind))"; continue }
+            $bgObj = $fetch.Deployment
+        }
+        if ($null -eq $bgObj) { $c.FailReason = "the deployment no longer exists"; continue }
         $roles = Get-BGSwDeploymentRoles -Deployment $bgObj
-        $c.Status = $roles.Status
-        $c.SourceId = $roles.Source.Id
-        $c.SourceType = $roles.Source.Type
+        $c.Status = $roles.Status; $c.SourceId = $roles.Source.Id; $c.SourceType = $roles.Source.Type
         $reasons = @()
         if ($roles.SwitchedOver) { $reasons += "already switched over" }
         elseif ($c.Status -ne 'AVAILABLE') { $reasons += "status is $($c.Status)" }
         $c.TasksOk = Test-BGSwTasksComplete $bgObj
         if (-not $c.TasksOk) { $reasons += "tasks incomplete" }
         if ([string]::IsNullOrWhiteSpace($c.SourceId)) { $reasons += "no Source" }
-        if ($reasons.Count -eq 0) {
-            $lag = Get-BGSwLagInfo -Deployment $bgObj -LookbackMinutes 15
-            $lagEsc = $false
-            while ((Get-BGSwLagGate -Lag $lag) -eq 'BLOCKED' -and $c.LagAttempt -lt $maxLagRetries -and -not $lagEsc) {
-                $c.LagAttempt++
-                Write-Log "Replica lag $($lag.Text) on $($c.BGName) - retry $($c.LagAttempt)/$maxLagRetries in ${lagRetryDelay}s (ESC = stop retrying)..." -ForegroundColor Yellow
-                # BG-3: the pause can be interrupted (it used to be an unbreakable Start-Sleep)
-                $lagEsc = Wait-BGSwEscape -Seconds $lagRetryDelay
-                $lag = Get-BGSwLagInfo -Deployment $bgObj -LookbackMinutes 5
+        if ($reasons.Count -gt 0) { $c.FailReason = ($reasons -join '; '); continue }
+        $preEntries.Add([PSCustomObject]@{ Cand = $c; Bg = $bgObj; Roles = $roles })
+        $preDetItems.Add(@{ Key = "s:$($c.BGId)"; Id = $roles.Source.Id; Type = $roles.Source.Type })
+        $preDetItems.Add(@{ Key = "t:$($c.BGId)"; Id = $roles.Target.Id; Type = $roles.Target.Type })
+    }
+    $preDetMap = if ($preDetItems.Count -gt 0) { Get-BGSwResourceDetailsBatch -Items $preDetItems.ToArray() -ThrottleLimit 6 } else { @{} }
+    # Parallel batch: CloudWatch lag for every candidate + one account-wide describe-pending-maintenance-actions
+    $lagMaintSpecs = New-Object System.Collections.Generic.List[object]
+    $metricByBg = @{}
+    if ($preEntries.Count -gt 0) {
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $endT = (Get-Date).ToUniversalTime(); $startT = $endT.AddMinutes(-15)
+        $lagMaintSpecs.Add(@{ Key = 'pm'; Args = @('rds', 'describe-pending-maintenance-actions', '--profile', $global:AWSProfile) })
+        foreach ($pe in $preEntries) {
+            $td = if ($preDetMap["t:$($pe.Cand.BGId)"] -and $preDetMap["t:$($pe.Cand.BGId)"].Ok) { $preDetMap["t:$($pe.Cand.BGId)"].Details } else { $null }
+            $eng = if ($td) { [string]$td.Engine } else { '' }
+            $m = Get-BGLagMetric -Type $pe.Roles.Target.Type -Engine $eng -Id $pe.Roles.Target.Id
+            $metricByBg[$pe.Cand.BGId] = @{ Metric = $m; Engine = $eng }
+            if ($m.Known) {
+                $lagMaintSpecs.Add(@{ Key = "lag:$($pe.Cand.BGId)"; Args = @(
+                    'cloudwatch', 'get-metric-statistics', '--namespace', 'AWS/RDS', '--metric-name', $m.Name,
+                    '--dimensions', "Name=$($m.Dimension),Value=$($m.Id)",
+                    '--start-time', $startT.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv), '--end-time', $endT.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv),
+                    '--period', '60', '--statistics', 'Maximum', '--output', 'json', '--profile', $global:AWSProfile) })
             }
-            $c.LagText = $lag.Text
-            # R1: the same check list as the single flow (the lag above, with its retries, is passed in)
-            $rows = @(Get-BGSwPreSwitchoverChecks -Deployment $bgObj -Lag $lag)
-            $c.Checks = $rows
-            $c.FirstBlockingIds = @(Get-BGSwBlockingChecks -Rows $rows | ForEach-Object { $_.Id })
-            foreach ($row in @(Get-BGSwBlockingChecks -Rows $rows | Where-Object { $_.Id -ne 'lag' -and @('status', 'tasks', 'roles') -notcontains $_.Id })) {
-                $reasons += "$($row.Name): $($row.Detail)"
-            }
-            switch (Get-BGSwLagGate -Lag $lag) {
-                'BLOCKED' { $reasons += "replica lag $($lag.Text) after $($c.LagAttempt) retries" }
-                'BROKEN' { $reasons += "replica lag BROKEN ($($lag.Text)) - replication is not running" }
-                'UNKNOWN' { $reasons += "replica lag unknown ($($lag.Text)) - run the single switchover and FORCE it if you accept that" }
-            }
-            # DBA-11: a version that cannot be read is UNKNOWN (shown, and the deployment is skipped) - never a silent skip of the check
-            try {
-                $tg = Get-BGSwResourceDetails -Id $roles.Target.Id -Type $roles.Target.Type
-                $c.TargetVersion = if ($tg) { [string]$tg.EngineVersion } else { 'UNKNOWN' }
-            } catch {
-                Write-RdsIgnored $_
-                $c.TargetVersion = 'UNKNOWN'
-            }
-            try {
-                $sv = Get-BGSwResourceDetails -Id $roles.Source.Id -Type $roles.Source.Type
-                $c.SourceVersion = if ($sv) { [string]$sv.EngineVersion } else { 'UNKNOWN' }
-            } catch { Write-RdsIgnored $_; $c.SourceVersion = 'UNKNOWN' }
-            if ($c.TargetVersion -eq 'UNKNOWN') { $reasons += 'target engine version could not be read' }
         }
+    }
+    $lmOut = if ($lagMaintSpecs.Count -gt 0) { Invoke-ParallelAwsRead -Specs $lagMaintSpecs.ToArray() -ThrottleLimit 6 } else { @{} }
+    $pmMap = $null
+    if ($lmOut['pm'] -and $lmOut['pm'].Ok) {
+        $pmMap = @{}
+        foreach ($pm in @($lmOut['pm'].Data.PendingMaintenanceActions)) {
+            if (-not $pm -or -not $pm.ResourceIdentifier) { continue }
+            $acts = @(@($pm.PendingMaintenanceActionDetails) | Where-Object { $_ } | ForEach-Object { [string]$_.Action })
+            $pmMap[[string]$pm.ResourceIdentifier] = $acts
+        }
+    }
+    foreach ($pe in $preEntries) {
+        $c = $pe.Cand; $bgObj = $pe.Bg; $roles = $pe.Roles
+        $srcD = if ($preDetMap["s:$($c.BGId)"] -and $preDetMap["s:$($c.BGId)"].Ok) { $preDetMap["s:$($c.BGId)"].Details } else { $null }
+        $tgtD = if ($preDetMap["t:$($c.BGId)"] -and $preDetMap["t:$($c.BGId)"].Ok) { $preDetMap["t:$($c.BGId)"].Details } else { $null }
+        $mi = $metricByBg[$c.BGId]
+        $m = $mi.Metric
+        if (-not $m.Known) {
+            $lag = [PSCustomObject]@{ Value = $null; AgeSeconds = $null; Fresh = $false; HasData = $false; IsAurora = ($roles.Target.Type -eq 'cluster'); Error = $null; Text = "no verified lag metric for $($roles.Target.Type) '$($roles.Target.Id)' (engine '$($mi.Engine)')" }
+        } else {
+            $rl = $lmOut["lag:$($c.BGId)"]
+            if ($rl -and $rl.Ok -and $rl.Data -and $rl.Data.Datapoints -and @($rl.Data.Datapoints).Count -gt 0) {
+                $sorted = @($rl.Data.Datapoints | Sort-Object { [datetime]$_.Timestamp } -Descending)
+                $latest = $sorted[0]; $ts = [datetime]$latest.Timestamp
+                $ageSec = [math]::Round(((Get-Date).ToUniversalTime() - $ts.ToUniversalTime()).TotalSeconds)
+                $v = [math]::Round([double]$latest.Maximum, 2); $fresh = ($ageSec -le 300)
+                $stale = if ($fresh) { '' } else { 'STALE - ' }
+                $recent = @($sorted | Select-Object -First 3 | ForEach-Object { [math]::Round([double]$_.Maximum, 2) })
+                $lag = [PSCustomObject]@{ Value = $v; AgeSeconds = $ageSec; Fresh = $fresh; HasData = $true; IsAurora = ($roles.Target.Type -eq 'cluster'); Error = $null; Recent = $recent; Text = "${v}s ($($stale)age ${ageSec}s, $($m.Name))" }
+            } else {
+                $err = if ($rl -and -not $rl.Ok) { $rl.Error } else { $null }
+                $why = if ($err) { "CloudWatch error: $err" } else { 'no datapoint' }
+                $lag = [PSCustomObject]@{ Value = $null; AgeSeconds = $null; Fresh = $false; HasData = $false; IsAurora = ($roles.Target.Type -eq 'cluster'); Error = $err; Text = "$($m.Name): $why" }
+            }
+        }
+        $lagEsc = $false
+        while ((Get-BGSwLagGate -Lag $lag) -eq 'BLOCKED' -and $c.LagAttempt -lt $maxLagRetries -and -not $lagEsc) {
+            $c.LagAttempt++
+            Write-Log "Replica lag $($lag.Text) on $($c.BGName) - retry $($c.LagAttempt)/$maxLagRetries in ${lagRetryDelay}s (ESC = stop retrying)..." -ForegroundColor Yellow
+            $lagEsc = Wait-BGSwEscape -Seconds $lagRetryDelay
+            $lag = Get-BGSwLagInfo -Deployment $bgObj -LookbackMinutes 5 -TargetEngine $mi.Engine
+        }
+        $c.LagText = $lag.Text
+        $reasons = @()
+        $rows = @(Get-BGSwPreSwitchoverChecks -Deployment $bgObj -Lag $lag -SourceDetails $srcD -TargetDetails $tgtD -PendingMaintenanceMap $pmMap)
+        $c.Checks = $rows
+        $c.FirstBlockingIds = @(Get-BGSwBlockingChecks -Rows $rows | ForEach-Object { $_.Id })
+        foreach ($row in @(Get-BGSwBlockingChecks -Rows $rows | Where-Object { $_.Id -ne 'lag' -and @('status', 'tasks', 'roles') -notcontains $_.Id })) {
+            $reasons += "$($row.Name): $($row.Detail)"
+        }
+        switch (Get-BGSwLagGate -Lag $lag) {
+            'BLOCKED' { $reasons += "replica lag $($lag.Text) after $($c.LagAttempt) retries" }
+            'BROKEN' { $reasons += "replica lag BROKEN ($($lag.Text)) - replication is not running" }
+            'UNKNOWN' { $reasons += "replica lag unknown ($($lag.Text)) - run the single switchover and FORCE it if you accept that" }
+        }
+        $c.TargetVersion = if ($tgtD -and $tgtD.EngineVersion) { [string]$tgtD.EngineVersion } else { 'UNKNOWN' }
+        $c.SourceVersion = if ($srcD -and $srcD.EngineVersion) { [string]$srcD.EngineVersion } else { 'UNKNOWN' }
+        if ($c.TargetVersion -eq 'UNKNOWN') { $reasons += 'target engine version could not be read' }
         $c.Eligible = ($reasons.Count -eq 0)
         $c.FailReason = ($reasons -join "; ")
     }
@@ -131,24 +186,58 @@
     Write-Host ""
 
     Reset-RdsRunbook   # R4: the commands of this batch (dry run) go into its runbook
-    # --- DBA-7 + R2, per deployment right before its switchover: the checks again (new blocking rows stop it),
-    #     then the state file; a deployment without a saved state is not started ---
+    # --- DBA-7 + R2, per deployment right before its switchover (parallel re-read + checks, then state file) ---
     $stateOk = New-Object System.Collections.Generic.List[object]
+    $reBgMap = Get-BGSwDeploymentsByIdParallel -Ids @($toRun | ForEach-Object { $_.BGId })
+    $reDetItems = New-Object System.Collections.Generic.List[object]
+    $reConnSpecs = New-Object System.Collections.Generic.List[object]
+    $reDepByBg = @{}
+    $inv2 = [System.Globalization.CultureInfo]::InvariantCulture
+    $endT2 = (Get-Date).ToUniversalTime(); $startT2 = $endT2.AddMinutes(-5)
     foreach ($c in $toRun) {
-        $fr = Get-BGSwDeploymentFresh -Identifier $c.BGId -Attempts 2 -DelaySeconds 3
-        if (-not $fr.Ok -or $null -eq $fr.Deployment) {
+        $rb = $reBgMap[$c.BGId]
+        $dep2 = if ($rb -and $rb.Ok) { $rb.Deployment } else { $f2 = Get-BGSwDeploymentFresh -Identifier $c.BGId -Attempts 2 -DelaySeconds 3; if ($f2.Ok) { $f2.Deployment } else { $null } }
+        if ($null -eq $dep2) {
             $c.SwitchoverError = 'deployment could not be re-read before the switchover - not started'
             $c.FinalStatus = 'NOT STARTED'; $c.Eligible = $false; $c.FailReason = $c.SwitchoverError
             continue
         }
-        $rows2 = @(Get-BGSwPreSwitchoverChecks -Deployment $fr.Deployment)
+        $reDepByBg[$c.BGId] = $dep2
+        $ro2 = Get-BGSwDeploymentRoles -Deployment $dep2
+        $reDetItems.Add(@{ Key = "s:$($c.BGId)"; Id = $ro2.Source.Id; Type = $ro2.Source.Type })
+        $reDetItems.Add(@{ Key = "t:$($c.BGId)"; Id = $ro2.Target.Id; Type = $ro2.Target.Type })
+        $dim2 = if ($c.SourceType -eq 'cluster') { "Name=DBClusterIdentifier,Value=$($c.SourceId)" } else { "Name=DBInstanceIdentifier,Value=$($c.SourceId)" }
+        $reConnSpecs.Add(@{ Key = "conn:$($c.BGId)"; Args = @('cloudwatch', 'get-metric-statistics', '--namespace', 'AWS/RDS', '--metric-name', 'DatabaseConnections', '--dimensions', $dim2, '--start-time', $startT2.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv2), '--end-time', $endT2.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv2), '--period', '60', '--statistics', 'Maximum', '--profile', $global:AWSProfile) })
+    }
+    $reDetMap = if ($reDetItems.Count -gt 0) { Get-BGSwResourceDetailsBatch -Items $reDetItems.ToArray() -ThrottleLimit 6 } else { @{} }
+    if ($reConnSpecs.Count -gt 0) { $reConnSpecs.Add(@{ Key = 'pm'; Args = @('rds', 'describe-pending-maintenance-actions', '--profile', $global:AWSProfile) }) }
+    $reConnOut = if ($reConnSpecs.Count -gt 0) { Invoke-ParallelAwsRead -Specs $reConnSpecs.ToArray() -ThrottleLimit 6 } else { @{} }
+    $rePmMap = $null
+    if ($reConnOut['pm'] -and $reConnOut['pm'].Ok) {
+        $rePmMap = @{}
+        foreach ($pm in @($reConnOut['pm'].Data.PendingMaintenanceActions)) {
+            if (-not $pm -or -not $pm.ResourceIdentifier) { continue }
+            $rePmMap[[string]$pm.ResourceIdentifier] = @(@($pm.PendingMaintenanceActionDetails) | Where-Object { $_ } | ForEach-Object { [string]$_.Action })
+        }
+    }
+    foreach ($c in $toRun) {
+        if (-not $reDepByBg.ContainsKey($c.BGId)) { continue }
+        $srcD2 = if ($reDetMap["s:$($c.BGId)"] -and $reDetMap["s:$($c.BGId)"].Ok) { $reDetMap["s:$($c.BGId)"].Details } else { $null }
+        $tgtD2 = if ($reDetMap["t:$($c.BGId)"] -and $reDetMap["t:$($c.BGId)"].Ok) { $reDetMap["t:$($c.BGId)"].Details } else { $null }
+        $rows2 = @(Get-BGSwPreSwitchoverChecks -Deployment $reDepByBg[$c.BGId] -SkipLag -SourceDetails $srcD2 -TargetDetails $tgtD2 -PendingMaintenanceMap $rePmMap)
         $newBlocking = @(Get-BGSwBlockingChecks -Rows $rows2 | Where-Object { $_.Id -ne 'lag' -and @($c.FirstBlockingIds) -notcontains $_.Id })
         if ($newBlocking.Count -gt 0) {
             $c.SwitchoverError = 'checks changed since the first look: ' + (@($newBlocking | ForEach-Object { "$($_.Name) $($_.Detail)" }) -join '; ') + ' - not started'
             $c.FinalStatus = 'NOT STARTED'; $c.Eligible = $false; $c.FailReason = $c.SwitchoverError
             continue
         }
-        if (Save-BGSwSwitchoverState -BGDeploymentId $c.BGId -SourceId $c.SourceId -SourceType $c.SourceType) { $stateOk.Add($c) }
+        $connBefore2 = $null
+        $rc2 = $reConnOut["conn:$($c.BGId)"]
+        if ($rc2 -and $rc2.Ok -and $rc2.Data) {
+            $pts2 = @(@($rc2.Data.Datapoints) | Where-Object { $null -ne $_ -and $null -ne $_.Maximum })
+            if ($pts2.Count -gt 0) { $connBefore2 = [double](($pts2 | Measure-Object -Property Maximum -Maximum).Maximum) }
+        }
+        if (Save-BGSwSwitchoverState -BGDeploymentId $c.BGId -SourceId $c.SourceId -SourceType $c.SourceType -SourceDetails $srcD2 -ConnectionsBefore $connBefore2 -HasConnectionsBefore) { $stateOk.Add($c) }
         else {
             $c.SwitchoverError = 'state before the switchover could not be saved - not started'
             $c.FinalStatus = 'NOT STARTED'; $c.Eligible = $false; $c.FailReason = $c.SwitchoverError
@@ -221,16 +310,16 @@
         }
         Clear-InstanceCache
 
-        # --- Report the real old Blue state once (stopping takes minutes) and go on: 'stopping' is fine ---
+        # --- Report the real old Blue state once (stopping takes minutes, checked in parallel) ---
         $pendingStops = @($toStop | Where-Object { $_.StopResult -eq "stopping" })
         if ($pendingStops.Count -gt 0) {
             Write-Host ""
             Write-Host "Checking old Blue status..." -ForegroundColor Cyan
+            $psItems = @($pendingStops | ForEach-Object { @{ Key = $_.OldBlueId; Id = $_.OldBlueId; Type = $_.OldBlueType } })
+            $psMap = Get-BGSwResourceDetailsBatch -Items $psItems -ThrottleLimit 6
             foreach ($c in $pendingStops) {
-                try {
-                    $d = Get-BGSwResourceDetails -Id $c.OldBlueId -Type $c.OldBlueType
-                    if ($d -and $d.Status) { $c.StopResult = $d.Status }
-                } catch { Write-RdsIgnored $_ }
+                $pr = $psMap[$c.OldBlueId]
+                if ($pr -and $pr.Ok -and $pr.Details -and $pr.Details.Status) { $c.StopResult = $pr.Details.Status }
                 Write-Host "    $($c.OldBlueId): $($c.StopResult)" -ForegroundColor Gray
             }
         }
@@ -343,30 +432,105 @@
     Read-Host "Press Enter to menu..." | Out-Null
 }
 
+function Resolve-BGSwOldBlueDeleteStart {
+    <#
+    .DESCRIPTION
+    AWS RDS cannot disable Deletion Protection on a stopped database. In interactive single delete,
+    offers to start it briefly (default Yes); in -Confirmed batch delete, honors -StartStoppedProtected.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Id, [string]$Type = 'db', [switch]$Confirmed, [switch]$StartStoppedProtected)
+    if ($Confirmed) {
+        if ($StartStoppedProtected) { return $true }
+        $startCmd = if ($Type -eq 'cluster') { 'start-db-cluster' } else { 'start-db-instance' }
+        Write-Host "  Cannot delete '$Id': database is 'stopped' with Deletion Protection ON (start declined; use $startCmd)." -ForegroundColor Red
+        return $false
+    }
+    Write-Host "  NOTE: '$Id' is 'stopped' with Deletion Protection ON." -ForegroundColor Yellow
+    Write-Host "  AWS RDS cannot disable Deletion Protection while stopped - it must be started briefly first," -ForegroundColor Yellow
+    Write-Host "  then Deletion Protection will be turned off and the database deleted." -ForegroundColor Yellow
+    if (-not (Read-InstOpsYesNo -Prompt "  Start '$Id' briefly so Deletion Protection can be disabled and it can be deleted? [Y/n]" -Default $true)) {
+        Write-Host "  Cancelled - '$Id' stays stopped with Deletion Protection ON. Nothing deleted." -ForegroundColor Yellow
+        return $false
+    }
+    return $true
+}
+
+function Start-BGSwMemberForUnprotect {
+    <#
+    .DESCRIPTION
+    Starts a stopped DB instance / Aurora cluster so AWS allows --no-deletion-protection, then waits
+    until it reaches 'available' (ESC cancels safely). Returns $null on success, else failure reason.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Id, [string]$Type = 'db', [string]$CurrentStatus = 'stopped')
+    $isCluster = ($Type -eq 'cluster')
+    $startVerb = if ($isCluster) { 'start-db-cluster' } else { 'start-db-instance' }
+    $idFlag = if ($isCluster) { '--db-cluster-identifier' } else { '--db-instance-identifier' }
+    if ($CurrentStatus -ne 'starting') {
+        Write-Host "  Starting '$Id' briefly so Deletion Protection can be disabled..." -ForegroundColor Cyan
+        try {
+            Invoke-AWS-WithRetry -Arguments @('rds', $startVerb, $idFlag, $Id, '--profile', $global:AWSProfile) | Out-Null
+        } catch {
+            $kind = Get-AwsErrorKind $_
+            # If already starting / available, check state before giving up
+            $chk = try { Get-BGSwResourceDetails -Id $Id -Type $Type } catch { $null }
+            if ($chk -and $chk.Status -eq 'available') { return $null }
+            if (-not ($chk -and $chk.Status -eq 'starting')) {
+                return "could not start '$Id' to disable deletion protection ($kind): $($_.Exception.Message)"
+            }
+        }
+    }
+    if ($global:DryRun) {
+        Write-Host "  [DRY-RUN] Would wait for '$Id' to become 'available' before disabling Deletion Protection." -ForegroundColor Magenta
+        return $null
+    }
+    Write-Host "  Waiting for '$Id' to reach 'available' (up to 20 min, ESC = cancel without deleting)..." -ForegroundColor Cyan
+    if (-not (Wait-BGSwResourceStatus -Id $Id -Type $Type -Status 'available' -TimeoutSeconds 1200)) {
+        return "'$Id' did not become 'available' in time (or wait was cancelled), so deletion protection was not touched and it was not deleted"
+    }
+    return $null
+}
+
 function Invoke-BGSwDeleteBatch {
     <#
     .DESCRIPTION
-    'Delete Blue/Green Deployment' with more than one deployment ticked: fresh roles for each, ONE action for all
-    (resource only / old Blue / green), deployments the action does not fit are left alone and listed, ONE final
-    snapshot choice, a summary and ONE typed confirmation ("DELETE <n>"), then the single-delete functions with
-    -Confirmed. Kept from the single delete: the production is never a target and every delete re-checks the
-    deployment right before it runs. An old Blue inside the protection window is left out (delete it alone, typed name).
+    'Delete Blue/Green Deployment' with more than one deployment ticked: fresh roles for each (fetched in parallel),
+    ONE action for all (resource only / old Blue / green), deployments the action does not fit are left alone and
+    listed, explicit batch prompt for old Blues inside/unknown 24 h protection window or stopped with Deletion
+    Protection ON (started concurrently in AWS after BG resource removal), ONE final snapshot choice, summary and
+    ONE typed confirmation ("DELETE <n>"), then the single-delete functions with -Confirmed.
     #>
     param([Parameter(Mandatory = $true)][object[]]$Deployments)
     Show-Header
     Write-Host "Reading $($Deployments.Count) deployment(s)..." -ForegroundColor Cyan
     $rows = [System.Collections.Generic.List[object]]::new()
     $skipped = [System.Collections.Generic.List[string]]::new()
+
+    $bgSpecs = New-Object System.Collections.Generic.List[object]
+    foreach ($p in $Deployments) {
+        $id = [string]$p.BlueGreenDeploymentIdentifier
+        $bgSpecs.Add(@{ Key = $id; Args = @('rds', 'describe-blue-green-deployments', '--blue-green-deployment-identifier', $id, '--profile', $global:AWSProfile) })
+    }
+    $bgMap = Invoke-ParallelAwsRead -Specs $bgSpecs.ToArray() -ThrottleLimit 6
     foreach ($p in $Deployments) {
         $id = [string]$p.BlueGreenDeploymentIdentifier
         $name = if ($p.BlueGreenDeploymentName) { [string]$p.BlueGreenDeploymentName } else { $id }
-        $f = Get-BGSwDeploymentFresh -Identifier $id -Attempts 2 -DelaySeconds 3
-        if (-not $f.Ok) { $skipped.Add("$name - could not be read ($($f.Kind))"); continue }
-        if ($null -eq $f.Deployment) { $skipped.Add("$name - no longer exists"); continue }
-        $roles = Get-BGSwDeploymentRoles -Deployment $f.Deployment
+        $rBg = $bgMap[$id]
+        $dep = $null
+        if ($rBg -and $rBg.Ok) {
+            if ($rBg.Data -and $rBg.Data.BlueGreenDeployments -and @($rBg.Data.BlueGreenDeployments).Count -gt 0) { $dep = @($rBg.Data.BlueGreenDeployments)[0] }
+        } elseif ($rBg -and $rBg.Kind -eq 'NotFound') {
+            $dep = $null
+        } else {
+            $f = Get-BGSwDeploymentFresh -Identifier $id -Attempts 2 -DelaySeconds 3
+            if (-not $f.Ok) { $skipped.Add("$name - could not be read ($($f.Kind))"); continue }
+            $dep = $f.Deployment
+        }
+        if ($null -eq $dep) { $skipped.Add("$name - no longer exists"); continue }
+        $roles = Get-BGSwDeploymentRoles -Deployment $dep
         if (@('SWITCHOVER_IN_PROGRESS', 'DELETING') -contains [string]$roles.Status) { $skipped.Add("$name - $($roles.Status), nothing can be deleted now"); continue }
-        $rows.Add([PSCustomObject]@{ Id = $id; Name = $name; Bg = $f.Deployment; Roles = $roles; Target = $null; Type = $null })
+        $rows.Add([PSCustomObject]@{ Id = $id; Name = $name; Bg = $dep; Roles = $roles; Target = $null; Type = $null; Details = $null; ProdDetails = $null; Window = $null; NeedsStart = $false })
     }
+
     $acts = @(
         [PSCustomObject]@{ Label = 'Delete the Blue/Green deployment resources only (all databases stay)'; Action = 'resource' },
         [PSCustomObject]@{ Label = 'Delete the OLD BLUE + the deployment resource (switched-over deployments; final snapshot by default)'; Action = 'oldblue' },
@@ -379,6 +543,22 @@ function Invoke-BGSwDeleteBatch {
         $action = $acts[$r.Index].Action
     }
 
+    # For oldblue, pre-fetch all old Blue + Production details in one parallel batch
+    $detMap = @{}
+    if ($action -eq 'oldblue' -and $rows.Count -gt 0) {
+        $detItems = New-Object System.Collections.Generic.List[object]
+        foreach ($x in $rows) {
+            $ro = $x.Roles
+            $other = $ro.Other
+            $certain = $ro.RolesCertain -and $other.Id -and $other.Id -ine $ro.Production.Id
+            if ($certain -and $ro.SwitchedOver) {
+                $detItems.Add(@{ Key = "old:$($x.Id)"; Id = $other.Id; Type = $other.Type })
+                $detItems.Add(@{ Key = "prod:$($x.Id)"; Id = $ro.Production.Id; Type = $ro.Production.Type })
+            }
+        }
+        if ($detItems.Count -gt 0) { $detMap = Get-BGSwResourceDetailsBatch -Items $detItems.ToArray() -ThrottleLimit 6 }
+    }
+
     $todo = [System.Collections.Generic.List[object]]::new()
     foreach ($x in $rows) {
         $ro = $x.Roles
@@ -386,13 +566,15 @@ function Invoke-BGSwDeleteBatch {
         $certain = $ro.RolesCertain -and $other.Id -and $other.Id -ine $ro.Production.Id
         if ($action -eq 'oldblue') {
             if (-not ($certain -and $ro.SwitchedOver)) { $skipped.Add("$($x.Name) - not switched over ($($ro.Status))"); continue }
-            $d = $null
-            try { $d = Get-BGSwResourceDetails -Id $other.Id -Type $other.Type } catch { $skipped.Add("$($x.Name) - old Blue '$($other.Id)' could not be read ($(Get-AwsErrorKind $_))"); continue }
+            $dr = $detMap["old:$($x.Id)"]
+            if (-not $dr -or -not $dr.Ok) { $skipped.Add("$($x.Name) - old Blue '$($other.Id)' could not be read ($(if ($dr) { $dr.Kind } else { 'Unknown' }))"); continue }
+            $d = $dr.Details
             if (-not $d) { $skipped.Add("$($x.Name) - old Blue '$($other.Id)' is already gone: use 'resource only'"); continue }
-            $w = Get-BGSwProtectionWindow -Arn $d.Arn
-            if ($w.Protected) { $skipped.Add("$($x.Name) - old Blue '$($other.Id)' is inside the $($w.Hours) h protection window ($($w.Text)): delete it alone"); continue }
             if ($d.IsReadReplica) { $skipped.Add("$($x.Name) - old Blue '$($other.Id)' is a read replica (no final snapshot possible): delete it alone"); continue }
-            if ($d.DeletionProtection -and $d.Status -eq 'stopped') { $skipped.Add("$($x.Name) - old Blue '$($other.Id)' is stopped with deletion protection ON: start it first"); continue }
+            $x.Details = $d
+            if ($detMap["prod:$($x.Id)"] -and $detMap["prod:$($x.Id)"].Ok) { $x.ProdDetails = $detMap["prod:$($x.Id)"].Details }
+            $x.Window = Get-BGSwProtectionWindow -Arn $d.Arn -TagList $d.TagList -HasTagList:([bool]$d.HasTagList) -BGDeploymentId $x.Id
+            $x.NeedsStart = [bool]($d.DeletionProtection -and $d.Status -eq 'stopped')
             $x.Target = [string]$other.Id
             $x.Type = [string]$other.Type
         } elseif ($action -eq 'green') {
@@ -400,6 +582,48 @@ function Invoke-BGSwDeleteBatch {
             $x.Target = [string]$other.Id
         }
         $todo.Add($x)
+    }
+
+    $allowWindowOverride = $false
+    $allowStartStopped = $false
+    if ($action -eq 'oldblue' -and $todo.Count -gt 0) {
+        $protItems = @($todo | Where-Object { $_.Window -and $_.Window.Protected })
+        if ($protItems.Count -gt 0) {
+            Write-Host ""
+            Write-Host "PROTECTION WINDOW: $($protItems.Count) old Blue(s) are inside the $($protItems[0].Window.Hours) h window (or have no recorded switchover date):" -ForegroundColor Yellow
+            foreach ($pi in $protItems) { Write-Host "  - $($pi.Target) ($($pi.Name)): $($pi.Window.Text)" -ForegroundColor Yellow }
+            Write-Host "Blue/Green has no switch-back: once deleted, going back means restoring from a snapshot or backup." -ForegroundColor DarkYellow
+            if ((Get-ProfileEnvironmentClass) -eq 'PROD') {
+                $pwAns = "$(Read-Host "PROD: type 'OVERRIDE' to include these $($protItems.Count) old Blue(s) in the batch delete, or Enter to skip them")".Trim()
+                $allowWindowOverride = ($pwAns -ceq 'OVERRIDE')
+            } else {
+                $allowWindowOverride = Read-InstOpsYesNo -Prompt "Include these $($protItems.Count) old Blue(s) in the batch delete? (y/N)" -Default $false
+            }
+            if (-not $allowWindowOverride) {
+                $kept = [System.Collections.Generic.List[object]]::new()
+                foreach ($x in $todo) {
+                    if ($x.Window -and $x.Window.Protected) { $skipped.Add("$($x.Name) - old Blue '$($x.Target)' skipped (protection window: $($x.Window.Text))") }
+                    else { $kept.Add($x) }
+                }
+                $todo = $kept
+            }
+        }
+        $startItems = @($todo | Where-Object { $_.NeedsStart })
+        if ($startItems.Count -gt 0) {
+            Write-Host ""
+            Write-Host "STOPPED + DELETION PROTECTION ON: $($startItems.Count) old Blue(s) ($((@($startItems | ForEach-Object { $_.Target }) -join ', ')))." -ForegroundColor Yellow
+            Write-Host "AWS RDS cannot disable Deletion Protection on a stopped database - they must be started briefly first." -ForegroundColor Yellow
+            if ($startItems.Count -gt 1) { Write-Host "In batch delete, all $($startItems.Count) will be started concurrently after removing their Blue/Green resources." -ForegroundColor Cyan }
+            $allowStartStopped = Read-InstOpsYesNo -Prompt "Start these $($startItems.Count) stopped old Blue(s) briefly to disable Deletion Protection and delete them? [Y/n]" -Default $true
+            if (-not $allowStartStopped) {
+                $kept2 = [System.Collections.Generic.List[object]]::new()
+                foreach ($x in $todo) {
+                    if ($x.NeedsStart) { $skipped.Add("$($x.Name) - old Blue '$($x.Target)' is stopped with deletion protection ON (start declined)") }
+                    else { $kept2.Add($x) }
+                }
+                $todo = $kept2
+            }
+        }
     }
 
     $snap = ''
@@ -419,7 +643,11 @@ function Invoke-BGSwDeleteBatch {
     Write-Host "------------------------------------------------------------"
     foreach ($x in $todo) {
         $what = if ($x.Target) { "delete $($x.Target)" } else { 'deployment resource only' }
-        Write-Host ("  {0,-40} [{1}]  production {2} stays | {3}" -f $x.Name, $x.Roles.Status, $x.Roles.Production.Id, $what) -ForegroundColor Yellow
+        $flags = New-Object System.Collections.Generic.List[string]
+        if ($x.NeedsStart) { $flags.Add('start briefly to unprotect') }
+        if ($x.Window -and $x.Window.Protected) { $flags.Add('window override') }
+        $note = if ($flags.Count -gt 0) { "  [$($flags -join '; ')]" } else { '' }
+        Write-Host ("  {0,-40} [{1}]  production {2} stays | {3}{4}" -f $x.Name, $x.Roles.Status, $x.Roles.Production.Id, $what, $note) -ForegroundColor Yellow
     }
     if ($snap) { Write-Host "  Final snapshot: $(if ($snap -eq 'keep') { 'YES, one per old Blue' } else { 'NO' })" -ForegroundColor $(if ($snap -eq 'keep') { 'Cyan' } else { 'Red' }) }
     if ($skipped.Count -gt 0) {
@@ -438,13 +666,69 @@ function Invoke-BGSwDeleteBatch {
         Read-Host "Press Enter to menu..." | Out-Null
         return
     }
+
+    # Concurrent start path when 2+ stopped protected old Blues need starting: remove BG resources & start all at once
     $done = 0
+    $multiStart = if ($action -eq 'oldblue' -and $allowStartStopped) { @($todo | Where-Object { $_.NeedsStart }) } else { @() }
+    $preStarted = @{}
+    if ($multiStart.Count -gt 1 -and -not $global:DryRun) {
+        Write-Host ""
+        Write-Host "Deleting $($multiStart.Count) Blue/Green resource(s) and starting stopped old Blues concurrently..." -ForegroundColor Cyan
+        $bgDeleted = [System.Collections.Generic.List[object]]::new()
+        foreach ($x in $multiStart) {
+            $np = Test-BGSwNotProduction -Candidate $x.Roles.Other -Production $x.Roles.Production -BGDeploymentId $x.Id -Role old -CandidateDetails $x.Details -ProductionDetails $x.ProdDetails
+            if ($np) { Write-Host "  REFUSED ($($x.Name)): $np" -ForegroundColor Red; $preStarted[$x.Id] = 'failed'; continue }
+            if (Remove-BGSwDeploymentResource -BGDeploymentId $x.Id -Status $x.Roles.Status) { $bgDeleted.Add($x) }
+            else { Write-Host "  Could not delete Blue/Green resource '$($x.Id)' - skipping '$($x.Target)'." -ForegroundColor Red; $preStarted[$x.Id] = 'failed' }
+        }
+        # Wait until all deleted BG resources disappear (1 list call per 5 s)
+        $waitIds = [System.Collections.Generic.List[string]]::new()
+        foreach ($x in $bgDeleted) { $waitIds.Add($x.Id) }
+        $bgDeadline = (Get-Date).AddSeconds(180)
+        while ($waitIds.Count -gt 0 -and (Get-Date) -lt $bgDeadline) {
+            try {
+                $allBgs = @(Get-BlueGreenDeployments -Force -ThrowOnError | Where-Object { $_ })
+                $alive = @{}
+                foreach ($b in $allBgs) { $alive[[string]$b.BlueGreenDeploymentIdentifier] = $true }
+                $still = [System.Collections.Generic.List[string]]::new()
+                foreach ($wid in $waitIds) { if ($alive.ContainsKey($wid)) { $still.Add($wid) } }
+                $waitIds = $still
+                if ($waitIds.Count -eq 0) { break }
+            } catch { Write-RdsIgnored $_ }
+            if (Wait-BGSwEscape -Seconds 5) { break }
+        }
+        foreach ($x in $bgDeleted) {
+            if ($waitIds -contains $x.Id) {
+                Write-Host "  Blue/Green resource '$($x.Id)' still deleting - skipping '$($x.Target)'." -ForegroundColor Yellow
+                $preStarted[$x.Id] = 'failed'
+                continue
+            }
+            $sVerb = if ($x.Type -eq 'cluster') { 'start-db-cluster' } else { 'start-db-instance' }
+            $sFlag = if ($x.Type -eq 'cluster') { '--db-cluster-identifier' } else { '--db-instance-identifier' }
+            try {
+                Write-Host "  Starting '$($x.Target)'..." -ForegroundColor Cyan
+                Invoke-AWS-WithRetry -Arguments @('rds', $sVerb, $sFlag, $x.Target, '--profile', $global:AWSProfile) | Out-Null
+                $x.Details.Status = 'starting'
+                $preStarted[$x.Id] = 'started'
+            } catch {
+                Write-Host "  Could not start '$($x.Target)' ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
+                $preStarted[$x.Id] = 'failed'
+            }
+        }
+    }
+
     foreach ($x in $todo) {
+        if ($preStarted[$x.Id] -eq 'failed') { continue }
         Write-Host ""
         Write-Host "--- $($x.Name) ---" -ForegroundColor Cyan
         $ok = switch ($action) {
             'resource' { Invoke-BGSwDeleteResourceOnly -Deployment $x.Bg -Roles $x.Roles -Confirmed }
-            'oldblue' { Invoke-BGSwDeleteOldBlue -BGDeploymentId $x.Id -Roles $x.Roles -FinalSnapshot $snap -Confirmed }
+            'oldblue' {
+                $skipBgDel = ($preStarted[$x.Id] -eq 'started')
+                Invoke-BGSwDeleteOldBlue -BGDeploymentId $x.Id -Roles $x.Roles -FinalSnapshot $snap -Confirmed `
+                    -AllowProtectionWindowOverride:$allowWindowOverride -StartStoppedProtected:$allowStartStopped `
+                    -PrefetchedOldDetails $x.Details -PrefetchedProdDetails $x.ProdDetails -SkipDeploymentDelete:$skipBgDel
+            }
             'green' { Invoke-BGSwDeleteGreen -Deployment $x.Bg -Roles $x.Roles -Confirmed }
         }
         if (@($ok)[-1] -eq $true) { $done++ }

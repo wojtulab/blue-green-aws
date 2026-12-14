@@ -639,15 +639,17 @@ function global:Invoke-ParallelAws {
     if ($list.Count -eq 0) { return @() }
     $worker = @'
 param([string[]]$AwsArgs)
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
 $lines = $null; $code = 0
 try { $lines = & aws @AwsArgs 2>&1; $code = $LASTEXITCODE } catch { $lines = @("$_"); $code = 255 }
+$sw.Stop()
 $o = New-Object System.Collections.Generic.List[string]
 $e = New-Object System.Collections.Generic.List[string]
 foreach ($l in @($lines)) {
     if ($null -eq $l) { continue }
     if ($l -is [System.Management.Automation.ErrorRecord]) { $e.Add("$l") } else { $o.Add([string]$l) }
 }
-[PSCustomObject]@{ Exit = $code; Out = ($o -join "`n"); Err = ($e -join "`n") }
+[PSCustomObject]@{ Exit = $code; Out = ($o -join "`n"); Err = ($e -join "`n"); Ms = [int]$sw.ElapsedMilliseconds }
 '@
     $pool = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool(1, [math]::Max(1, [math]::Min($ThrottleLimit, $list.Count)))
     $pool.Open()
@@ -684,11 +686,12 @@ foreach ($l in @($lines)) {
             }
             $out = @($r.Ps.EndInvoke($r.Handle))
             if ($out.Count -gt 0 -and $out[0]) {
-                $results.Add([PSCustomObject]@{ Index = $r.Index; Exit = [int]$out[0].Exit; Out = [string]$out[0].Out; Err = [string]$out[0].Err })
+                $msVal = if ($out[0].PSObject.Properties['Ms']) { [int]$out[0].Ms } else { 0 }
+                $results.Add([PSCustomObject]@{ Index = $r.Index; Exit = [int]$out[0].Exit; Out = [string]$out[0].Out; Err = [string]$out[0].Err; Ms = $msVal })
             } else {
                 $msg = (@($r.Ps.Streams.Error | ForEach-Object { "$_" }) -join "`n")
                 if (-not $msg) { $msg = 'no result from the runspace' }
-                $results.Add([PSCustomObject]@{ Index = $r.Index; Exit = 255; Out = ''; Err = $msg })
+                $results.Add([PSCustomObject]@{ Index = $r.Index; Exit = 255; Out = ''; Err = $msg; Ms = 0 })
             }
         }
     } finally {
@@ -843,6 +846,7 @@ function Invoke-AWS-WithRetry {
         }
 
         if ($exitCode -eq 0) {
+            $global:SsoNeedsRefresh = $false
             if ($isMutating -and -not $NoAudit) { Write-AuditLog -Arguments $finalArgs -Result 'OK' -Id $auditId -AwsProfile $callProfile }
             Write-AwsCallTelemetry -Arguments $finalArgs -AwsProfile $callProfile -Stopwatch $callClock -Attempts $attempt -ExitCode 0
             return $stdout.ToArray()

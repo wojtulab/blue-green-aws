@@ -688,8 +688,15 @@ function Start-RdsMain {
     $global:UpdateAvailable = $null
     Show-UpdateNotice
     # (the notice block itself lives in Show-UpdateNotice)
-    # PS-18: the region variables set by the tool are put back however the tool ends (Quit included)
-    $savedRegionEnv = @{ AWS_REGION = $env:AWS_REGION; AWS_DEFAULT_REGION = $env:AWS_DEFAULT_REGION }
+    # PS-18: the region and CLI perf variables set by the tool are put back however the tool ends (Quit included)
+    $savedRegionEnv = @{
+        AWS_REGION                = $env:AWS_REGION
+        AWS_DEFAULT_REGION        = $env:AWS_DEFAULT_REGION
+        AWS_EC2_METADATA_DISABLED = $env:AWS_EC2_METADATA_DISABLED
+        AWS_CLI_AUTO_PROMPT       = $env:AWS_CLI_AUTO_PROMPT
+    }
+    if (-not $env:AWS_EC2_METADATA_DISABLED) { $env:AWS_EC2_METADATA_DISABLED = 'true' }
+    if (-not $env:AWS_CLI_AUTO_PROMPT) { $env:AWS_CLI_AUTO_PROMPT = 'off' }
     try {
         while ($true) {
             $global:AWSConfigDataCache = $null  # Clear config cache on session restart
@@ -723,6 +730,8 @@ function Start-RdsMain {
     } finally {
         $env:AWS_REGION = $savedRegionEnv['AWS_REGION']
         $env:AWS_DEFAULT_REGION = $savedRegionEnv['AWS_DEFAULT_REGION']
+        $env:AWS_EC2_METADATA_DISABLED = $savedRegionEnv['AWS_EC2_METADATA_DISABLED']
+        $env:AWS_CLI_AUTO_PROMPT = $savedRegionEnv['AWS_CLI_AUTO_PROMPT']
     }
 }
 
@@ -782,29 +791,37 @@ function Select-AWSProfile {
     if ($sessionInfo -eq "__OTA__") { return "__RESTART__" }
 
     Write-Log "Loading AWS Profiles..." -ForegroundColor Green
-    $origEAP = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $allProfiles = aws configure list-profiles
-        if ($allProfiles -is [string]) { $allProfiles = @($allProfiles) }
-        elseif ($allProfiles -is [Array]) { }
-        else { $allProfiles = @() }
-    } catch {
-        Write-Log "Error listing profiles: $_" -ForegroundColor Red
-        $allProfiles = @()
-    } finally {
-        $ErrorActionPreference = $origEAP
-    }
-
     # Store config metadata globally for header use
     if ($sessionInfo) {
         $global:AWSConfigMetadata = $sessionInfo.ConfigData.Metadata
+        $cfgForList = $sessionInfo.ConfigData
     } else {
         # Cache AWS config data to avoid re-parsing
         if (!$global:AWSConfigDataCache) {
             $global:AWSConfigDataCache = Get-AWSConfigData
         }
         $global:AWSConfigMetadata = $global:AWSConfigDataCache.Metadata
+        $cfgForList = $global:AWSConfigDataCache
+    }
+
+    # Prefer profiles already parsed from ~/.aws/config + credentials (saves one aws.exe boot)
+    $allProfiles = @()
+    if ($cfgForList -and $cfgForList.ContainsKey('AllProfiles') -and @($cfgForList.AllProfiles).Count -gt 0) {
+        $allProfiles = @($cfgForList.AllProfiles)
+    } else {
+        $origEAP = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $allProfiles = aws configure list-profiles
+            if ($allProfiles -is [string]) { $allProfiles = @($allProfiles) }
+            elseif ($allProfiles -is [Array]) { }
+            else { $allProfiles = @() }
+        } catch {
+            Write-Log "Error listing profiles: $_" -ForegroundColor Red
+            $allProfiles = @()
+        } finally {
+            $ErrorActionPreference = $origEAP
+        }
     }
 
     # 2. Filter Profiles if session selected

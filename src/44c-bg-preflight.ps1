@@ -14,10 +14,11 @@
 }
 
 function global:Get-BGPreflightParameterMap {
-    # All parameters of one group in ONE describe call (name -> value); the requirement table reads from it.
+    # User-modified parameters of one group in ONE small describe call (--source user: engine defaults
+    # already pass Test-BGPreflightRequirement, so downloading ~450 default rows across 5 pages is avoided).
     param([string]$Group, [switch]$Cluster)
     $cmd = if ($Cluster) { @('rds', 'describe-db-cluster-parameters', '--db-cluster-parameter-group-name', $Group) } else { @('rds', 'describe-db-parameters', '--db-parameter-group-name', $Group) }
-    $data = Invoke-AwsJson -Arguments ($cmd + @('--profile', $global:AWSProfile))
+    $data = Invoke-AwsJson -Arguments ($cmd + @('--source', 'user', '--profile', $global:AWSProfile))
     $map = @{}
     foreach ($p in @($data.Parameters)) { if ($p -and $p.ParameterName -and $null -ne $p.ParameterValue) { $map[[string]$p.ParameterName] = [string]$p.ParameterValue } }
     return $map

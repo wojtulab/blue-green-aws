@@ -78,9 +78,10 @@ function Get-InstOpsBlueGreenMembership {
     describe the deployment. Deployments with status SWITCHOVER_COMPLETED are ignored (their old Blue
     is meant to be stopped/deleted afterwards).
     #>
+    param([switch]$UseFreshCache)
     $map = @{}
     try {
-        $bgs = @(Get-BlueGreenDeployments -Force -ThrowOnError | Where-Object { $_ })
+        $bgs = @(Get-BlueGreenDeployments -Force:(-not $UseFreshCache) -ThrowOnError | Where-Object { $_ })
     } catch {
         return [PSCustomObject]@{ Ok = $false; Error = "$($_.Exception.Message)"; Map = $map }
     }
@@ -116,9 +117,14 @@ function Get-InstOpsBlueGreenReason {
 }
 
 function Get-InstOpsFreshInstances {
-    # Forced re-read of the instance list; returns a hashtable id -> instance object.
+    # Forced re-read of the instance list (or reuse cache refreshed < MaxCacheAgeSeconds ago); returns id -> instance object.
+    param([int]$MaxCacheAgeSeconds = 0)
+    $useCache = $false
+    if ($MaxCacheAgeSeconds -gt 0 -and $null -ne $global:RDSInstancesCache -and $global:RDSInstancesCacheTime -and $global:RDSInstancesCacheKey -eq (Get-SessionCacheKey)) {
+        if (((Get-Date) - $global:RDSInstancesCacheTime).TotalSeconds -lt $MaxCacheAgeSeconds) { $useCache = $true }
+    }
     $map = @{}
-    foreach ($i in @(Get-CachedRDSInstances -Force | Where-Object { $_ })) { $map[[string]$i.DBInstanceIdentifier] = $i }
+    foreach ($i in @(Get-CachedRDSInstances -Force:(-not $useCache) | Where-Object { $_ })) { $map[[string]$i.DBInstanceIdentifier] = $i }
     return $map
 }
 
@@ -625,8 +631,15 @@ function Remove-RDS-Interactive {
 
     Show-Header
     Write-Host "Checking the current state of the selected instances..." -ForegroundColor DarkGray
-    $fresh = Get-InstOpsFreshInstances
-    $bgm = Get-InstOpsBlueGreenMembership
+    $instFresh = ($null -ne $global:RDSInstancesCache -and $global:RDSInstancesCacheTime -and $global:RDSInstancesCacheKey -eq (Get-SessionCacheKey) -and ((Get-Date) - $global:RDSInstancesCacheTime).TotalSeconds -lt 5)
+    if ($instFresh) {
+        $fresh = Get-InstOpsFreshInstances -MaxCacheAgeSeconds 5
+        $bgm = Get-InstOpsBlueGreenMembership
+    } else {
+        $par = Update-RdsAndBGCacheParallel -Force
+        $fresh = Get-InstOpsFreshInstances -MaxCacheAgeSeconds $(if ($par.InstancesOk) { 15 } else { 0 })
+        $bgm = Get-InstOpsBlueGreenMembership -UseFreshCache:$par.BGDeploymentsOk
+    }
     if (-not $bgm.Ok) {
         Write-Host "WARNING: Blue/Green deployments could not be read ($($bgm.Error))." -ForegroundColor Yellow
         Write-Host "         Deleting a Blue/Green member breaks the deployment." -ForegroundColor Yellow

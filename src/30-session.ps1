@@ -287,6 +287,7 @@ function Check-SSOSession {
         # 'aws sso login'). Saves one aws.exe start + OIDC refresh + STS (5-10 s) every time the 1 h access token lapsed.
         if ($ssoStatus -in @('Valid', 'Refreshable') -and $acctId) {
             $global:AWSAccountId = $acctId
+            $global:SsoNeedsRefresh = ($ssoStatus -eq 'Refreshable')
             $how = if ($ssoStatus -eq 'Valid') { 'cached' } else { 'cached, token refreshes on first call' }
             Write-Log "AWS SSO session valid ($how) for '$global:AWSProfile' (Account: $acctId)." -ForegroundColor Gray
             return $true
@@ -399,6 +400,7 @@ function global:Reset-SessionState {
     #>
     param([switch]$KeepRegion, [switch]$KeepAccount)
     $global:SelectedInstance = $null
+    $global:SsoNeedsRefresh = $false
     if (-not $KeepAccount) { $global:AWSAccountId = $null }
     $global:RDSInstancesCache = $null
     $global:RDSInstancesCacheTime = $null
@@ -618,8 +620,11 @@ function Get-AWSConfigData {
         SsoSessions      = @{} # SessionName -> @{ StartUrl, Region }
         AccountIds       = @{} # ProfileName -> 12-digit Account ID (from sso_account_id or role_arn)
         ProfileStartUrls = @{} # ProfileName -> legacy sso_start_url
+        AllProfiles      = @() # Every profile name declared in config and credentials (avoids 'aws configure list-profiles')
     }
 
+    $seenProfiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $allProfileList = New-Object System.Collections.Generic.List[string]
     $configFile = Get-AWSConfigFilePath
 
     if (Test-Path $configFile) {
@@ -637,9 +642,11 @@ function Get-AWSConfigData {
                 if ($header -eq "default") {
                     $currentProfile = "default"
                     $currentSsoSession = $null
+                    if ($seenProfiles.Add($currentProfile)) { $allProfileList.Add($currentProfile) }
                 } elseif ($header -match "^profile\s+(?<name>.+)") {
                     $currentProfile = $matches['name'].Trim()
                     $currentSsoSession = $null
+                    if ($seenProfiles.Add($currentProfile)) { $allProfileList.Add($currentProfile) }
                 } elseif ($header -match "^sso-session\s+(?<name>.+)") {
                     $currentSsoSession = $matches['name'].Trim()
                     $currentProfile = $null
@@ -726,6 +733,19 @@ function Get-AWSConfigData {
             }
         }
     }
+    $credFile = Get-AWSCredentialsFilePath
+    if ($credFile -and (Test-Path -LiteralPath $credFile)) {
+        try {
+            foreach ($cline in (Get-Content -LiteralPath $credFile)) {
+                $t = "$cline".Trim()
+                if ($t -match '^\[(?<name>[^\]\s]+)\]$') {
+                    $pn = $Matches['name'].Trim()
+                    if ($pn -and $seenProfiles.Add($pn)) { $allProfileList.Add($pn) }
+                }
+            }
+        } catch { Write-RdsIgnored $_ }
+    }
+    $data.AllProfiles = $allProfileList.ToArray()
     return $data
 }
 

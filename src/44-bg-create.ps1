@@ -249,7 +249,13 @@ function global:Start-BGCreatePrefetchJob {
     $supported = @(Get-BGCreateSupportedEngines)
     $engines = @(@($Instances) | Where-Object { $_ } | ForEach-Object { "$($_.Engine)".Trim().ToLowerInvariant() } |
         Where-Object { $supported -contains $_ } | Sort-Object -Unique)
+    # Skip engines already warm in the 24 h disk cache (avoid redundant background --include-all calls on Wi-Fi)
+    $engines = @($engines | Where-Object {
+        $df = Get-EngineFamilyCacheFile -Engine $_
+        -not ($df -and (Test-Path -LiteralPath $df) -and ((Get-Date) - (Get-Item -LiteralPath $df).LastWriteTime).TotalHours -lt 24)
+    })
     if ($engines.Count -eq 0) { return $null }
+    if ($global:SsoNeedsRefresh) { return $null }
     try {
         return Start-BackgroundJob -ScriptBlock {
             param($EngineList, $ProfileName, $RegionName)
@@ -300,7 +306,10 @@ function global:Receive-BGCreatePrefetch {
         $parsed = ([string]$hit.Json) | ConvertFrom-Json
         $map = @{}
         foreach ($r in @($parsed)) { if ($r -and $r.V) { $map[[string]$r.V] = [string]$r.F } }
-        if ($map.Count -gt 0) { return $map }
+        if ($map.Count -gt 0) {
+            Save-EngineFamilyCache -Engine $Engine -Map $map
+            return $map
+        }
     } catch {
         Write-Log "Prefetch for '$Engine' failed: $($_.Exception.Message)" -NoConsole
     }
@@ -472,15 +481,17 @@ function global:Select-BGCreateParameterGroup {
         Write-Log "Could not determine the parameter group family automatically." -ForegroundColor Yellow
         return (Read-BGCreateManualParameterGroup -What $what.ToLowerInvariant())
     }
+    $force = $false
     while ($true) {
         Write-Log "Fetching $($what.ToLowerInvariant())s for family $Family..." -ForegroundColor Green
         $pgs = $null
         try {
-            $pgs = @(Get-ParameterGroupsByFamily -Family $Family -Cluster:$Cluster -Force)
+            $pgs = @(Get-ParameterGroupsByFamily -Family $Family -Cluster:$Cluster -Force:$force)
         } catch {
             Write-Log "Could not list $($what.ToLowerInvariant())s ($(Get-AwsErrorKind $_)): $($_.Exception.Message)" -ForegroundColor Red
             return (Read-BGCreateManualParameterGroup -What $what.ToLowerInvariant())
         }
+        $force = $false
         $pgs = @($pgs | Where-Object { $_ -and $_.DBParameterGroupName })
         if ($pgs.Count -eq 0) {
             Write-Host "No $($what.ToLowerInvariant())s found for family $Family - AWS uses the default group." -ForegroundColor Yellow
@@ -499,7 +510,7 @@ function global:Select-BGCreateParameterGroup {
         $title = if ($CurrentName) { "Select $what (Family: $Family | Current: $CurrentName)" } else { "Select $what (Family: $Family)" }
         $raw = Show-Menu -Title $title -Options $opts -EnableFilter -MultiSelect -MaxSelectionCount 1 -InitialSelection @($init)
         $res = Resolve-MenuResult -Result $raw -Count $opts.Count -MultiSelect
-        if ($res.Action -eq 'Refresh') { continue }
+        if ($res.Action -eq 'Refresh') { $force = $true; continue }
         if ($res.Action -ne 'Selected') { $out.Action = $res.Action; return $out }
         $idx = if (@($res.Indices).Count -gt 0) { [int]@($res.Indices)[0] } else { 0 }
         if ($idx -ge 1) { $out.Name = [string]$opts[$idx].Value }
@@ -701,7 +712,7 @@ function global:Read-BGCreateAdvancedOptions {
     else { $items += [PSCustomObject]@{ Key = 'upg'; Label = $upgLabel } }
     while ($true) {
         $res = Resolve-MenuResult -Result (Show-Menu -Title 'What to change on green - SPACE = tick, ENTER = confirm (none ticked = highlighted)' -Options $items -MultiSelect) -Count $items.Count -MultiSelect
-        if ($res.Action -eq 'Refresh') { continue }
+        if ($res.Action -eq 'Refresh') { $force = $true; continue }
         if ($res.Action -ne 'Selected') { return $res.Action }
         break
     }
@@ -751,7 +762,7 @@ function global:Read-BGCreateAdvancedOptions {
             $opts += [PSCustomObject]@{ Label = $(if ($isCur) { "$t [CURRENT]" } else { $t }); Color = $(if ($isCur) { 'Green' } else { 'Gray' }); Value = $t }
         }
         $res = Resolve-MenuResult -Result (Show-Menu -Title "Target storage type (current: $curType)" -Options $opts) -Count $opts.Count
-        if ($res.Action -eq 'Refresh') { continue }
+        if ($res.Action -eq 'Refresh') { $force = $true; continue }
         if ($res.Action -ne 'Selected') { return $res.Action }
         $v = $opts[$res.Index].Value
         if ($v -and $v -ne $curType) { $Plan.TargetStorageType = [string]$v }

@@ -17,7 +17,15 @@ function Get-BGSwPreSwitchoverChecks {
     Aurora rules are the ones the AWS "Limitations and considerations for Aurora blue/green deployments" page
     states as not supported; documented limits that cannot be checked from here are WARN rows.
     #>
-    param([Parameter(Mandatory = $true)]$Deployment, [int]$LookbackMinutes = 15, $Lag = $null)
+    param(
+        [Parameter(Mandatory = $true)]$Deployment,
+        [int]$LookbackMinutes = 15,
+        $Lag = $null,
+        [switch]$SkipLag,
+        $SourceDetails = $null,
+        $TargetDetails = $null,
+        [hashtable]$PendingMaintenanceMap = $null
+    )
     $rows = New-Object System.Collections.Generic.List[object]
     $add = { param($Id, $Name, $Status, $Blocking, $Detail, $Lag = $null, $Data = $null) $rows.Add([PSCustomObject]@{ Id = $Id; Name = $Name; Status = $Status; Blocking = [bool]$Blocking; Detail = $Detail; Lag = $Lag; Data = $Data }) }
 
@@ -37,25 +45,77 @@ function Get-BGSwPreSwitchoverChecks {
     if ($roles.RolesCertain) { & $add 'roles' 'Roles' 'PASS' $false "certain ($($roles.Status))" }
     else { & $add 'roles' 'Roles' 'FAIL' $true "not certain while $($roles.Status)" }
 
-    # 4. engine versions and both members
-    $srcD = $null; $tgtD = $null
-    try {
-        $srcD = Get-BGSwResourceDetails -Id $roles.Source.Id -Type $roles.Source.Type
-        $tgtD = Get-BGSwResourceDetails -Id $roles.Target.Id -Type $roles.Target.Type
-    } catch {
-        Write-RdsIgnored $_
+    # 4. engine versions and both members (fetched in parallel when not pre-supplied)
+    $srcD = $SourceDetails; $tgtD = $TargetDetails
+    if (-not $srcD -or -not $tgtD) {
+        $detItems = New-Object System.Collections.Generic.List[object]
+        if (-not $srcD -and $roles.Source.Id) { $detItems.Add(@{ Key = 'src'; Id = $roles.Source.Id; Type = $roles.Source.Type }) }
+        if (-not $tgtD -and $roles.Target.Id) { $detItems.Add(@{ Key = 'tgt'; Id = $roles.Target.Id; Type = $roles.Target.Type }) }
+        if ($detItems.Count -gt 0) {
+            $detMap = Get-BGSwResourceDetailsBatch -Items $detItems.ToArray() -ThrottleLimit 2
+            if (-not $srcD -and $detMap['src'] -and $detMap['src'].Ok) { $srcD = $detMap['src'].Details }
+            if (-not $tgtD -and $detMap['tgt'] -and $detMap['tgt'].Ok) { $tgtD = $detMap['tgt'].Details }
+        }
     }
-    if ($srcD -and $tgtD) { & $add 'versions' 'Engine versions' 'PASS' $false "$($srcD.Engine) $($srcD.EngineVersion) -> $($tgtD.EngineVersion)" $null @{ TargetVersion = [string]$tgtD.EngineVersion } }
-    else { & $add 'versions' 'Engine versions' 'UNKNOWN' $true 'could not read both members' }
+    if ($srcD -and $tgtD) {
+        & $add 'versions' 'Engine versions' 'PASS' $false "$($srcD.Engine) $($srcD.EngineVersion) -> $($tgtD.EngineVersion)" $null @{
+            SourceVersion = [string]$srcD.EngineVersion; TargetVersion = [string]$tgtD.EngineVersion
+            SourceDetails = $srcD; TargetDetails = $tgtD
+        }
+    } else {
+        & $add 'versions' 'Engine versions' 'UNKNOWN' $true 'could not read both members' $null @{ SourceDetails = $srcD; TargetDetails = $tgtD }
+    }
 
-    # 5. replica lag (fresh datapoints only; BLOCKED is a wait-able state, BROKEN and UNKNOWN never pass)
-    $lag = if ($null -ne $Lag) { $Lag } else { Get-BGSwLagInfo -Deployment $Deployment -LookbackMinutes $LookbackMinutes }
-    $gate = Get-BGSwLagGate -Lag $lag
-    switch ($gate) {
-        'READY'   { & $add 'lag' 'Replica lag' 'PASS' $false $lag.Text $lag }
-        'BLOCKED' { & $add 'lag' 'Replica lag' 'BLOCKED' $true $lag.Text $lag }
-        'BROKEN'  { & $add 'lag' 'Replica lag' 'FAIL' $true "replication is not running - $($lag.Text)" $lag }
-        default   { & $add 'lag' 'Replica lag' 'UNKNOWN' $true "no fresh datapoint - $($lag.Text)" $lag }
+    # 5 + 8 parallel batch: CloudWatch lag (if needed) + pending maintenance (if not in map)
+    $lag = $Lag
+    $needLag = (-not $SkipLag -and $null -eq $lag)
+    $needMaint = ($srcD -and $srcD.Arn -and $srcD.Arn -like 'arn:*' -and ($null -eq $PendingMaintenanceMap))
+    $tgtEngine = if ($tgtD) { [string]$tgtD.Engine } else { '' }
+    $metric = if ($needLag) { Get-BGLagMetric -Type $roles.Target.Type -Engine $tgtEngine -Id $roles.Target.Id } else { $null }
+    $parSpecs = New-Object System.Collections.Generic.List[object]
+    if ($needLag -and $metric -and $metric.Known) {
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $endT = (Get-Date).ToUniversalTime(); $startT = $endT.AddMinutes(-$LookbackMinutes)
+        $parSpecs.Add(@{ Key = 'lag'; Args = @(
+            'cloudwatch', 'get-metric-statistics', '--namespace', 'AWS/RDS', '--metric-name', $metric.Name,
+            '--dimensions', "Name=$($metric.Dimension),Value=$($metric.Id)",
+            '--start-time', $startT.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv), '--end-time', $endT.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv),
+            '--period', '60', '--statistics', 'Maximum', '--output', 'json', '--profile', $global:AWSProfile) })
+    }
+    if ($needMaint) {
+        $parSpecs.Add(@{ Key = 'maint'; Args = @('rds', 'describe-pending-maintenance-actions', '--resource-identifier', [string]$srcD.Arn, '--profile', $global:AWSProfile) })
+    }
+    $parOut = if ($parSpecs.Count -gt 0) { Invoke-ParallelAwsRead -Specs $parSpecs.ToArray() -ThrottleLimit 2 } else { @{} }
+
+    if (-not $SkipLag) {
+        if ($null -eq $lag) {
+            if (-not $metric -or -not $metric.Known) {
+                $lag = [PSCustomObject]@{ Value = $null; AgeSeconds = $null; Fresh = $false; HasData = $false; IsAurora = ($roles.Target.Type -eq 'cluster'); Error = $null; Text = "no verified lag metric for $($roles.Target.Type) '$($roles.Target.Id)' (engine '$tgtEngine')" }
+            } else {
+                $rl = $parOut['lag']
+                if ($rl -and $rl.Ok -and $rl.Data -and $rl.Data.Datapoints -and @($rl.Data.Datapoints).Count -gt 0) {
+                    $sorted = @($rl.Data.Datapoints | Sort-Object { [datetime]$_.Timestamp } -Descending)
+                    $latest = $sorted[0]; $ts = [datetime]$latest.Timestamp
+                    $ageSec = [math]::Round(((Get-Date).ToUniversalTime() - $ts.ToUniversalTime()).TotalSeconds)
+                    $v = [math]::Round([double]$latest.Maximum, 2)
+                    $fresh = ($ageSec -le 300)
+                    $stale = if ($fresh) { '' } else { 'STALE - ' }
+                    $recent = @($sorted | Select-Object -First 3 | ForEach-Object { [math]::Round([double]$_.Maximum, 2) })
+                    $lag = [PSCustomObject]@{ Value = $v; AgeSeconds = $ageSec; Fresh = $fresh; HasData = $true; IsAurora = ($roles.Target.Type -eq 'cluster'); Error = $null; Recent = $recent; Text = "${v}s ($($stale)age ${ageSec}s, $($metric.Name))" }
+                } else {
+                    $err = if ($rl -and -not $rl.Ok) { $rl.Error } else { $null }
+                    $why = if ($err) { "CloudWatch error: $err" } else { 'no datapoint' }
+                    $lag = [PSCustomObject]@{ Value = $null; AgeSeconds = $null; Fresh = $false; HasData = $false; IsAurora = ($roles.Target.Type -eq 'cluster'); Error = $err; Text = "$($metric.Name): $why" }
+                }
+            }
+        }
+        $gate = Get-BGSwLagGate -Lag $lag
+        switch ($gate) {
+            'READY'   { & $add 'lag' 'Replica lag' 'PASS' $false $lag.Text $lag }
+            'BLOCKED' { & $add 'lag' 'Replica lag' 'BLOCKED' $true $lag.Text $lag }
+            'BROKEN'  { & $add 'lag' 'Replica lag' 'FAIL' $true "replication is not running - $($lag.Text)" $lag }
+            default   { & $add 'lag' 'Replica lag' 'UNKNOWN' $true "no fresh datapoint - $($lag.Text)" $lag }
+        }
     }
 
     # 6. documented Aurora limits (only when the production is an Aurora cluster)
@@ -82,13 +142,20 @@ function Get-BGSwPreSwitchoverChecks {
     }
 
     # 8. pending maintenance actions of the production (DBA-13 / R1)
-    if ($srcD -and $srcD.Arn) {
-        try {
-            $pending = @(Get-BGSwPendingMaintenance -Arn $srcD.Arn)
+    if ($srcD -and $srcD.Arn -and $srcD.Arn -like 'arn:*') {
+        if ($null -ne $PendingMaintenanceMap) {
+            $pending = if ($PendingMaintenanceMap.ContainsKey([string]$srcD.Arn)) { @($PendingMaintenanceMap[[string]$srcD.Arn]) } else { @() }
             if ($pending.Count -gt 0) { & $add 'maintenance' 'Pending maintenance' 'WARN' $false ("pending: " + ($pending -join ', ')) }
             else { & $add 'maintenance' 'Pending maintenance' 'PASS' $false 'none' }
-        } catch {
-            & $add 'maintenance' 'Pending maintenance' 'UNKNOWN' $false "could not read ($(Get-AwsErrorKind $_))"
+        } else {
+            $rm = $parOut['maint']
+            if ($rm -and $rm.Ok) {
+                $pending = @(@($rm.Data.PendingMaintenanceActions) | ForEach-Object { @($_.PendingMaintenanceActionDetails) } | Where-Object { $_ } | ForEach-Object { [string]$_.Action })
+                if ($pending.Count -gt 0) { & $add 'maintenance' 'Pending maintenance' 'WARN' $false ("pending: " + ($pending -join ', ')) }
+                else { & $add 'maintenance' 'Pending maintenance' 'PASS' $false 'none' }
+            } else {
+                & $add 'maintenance' 'Pending maintenance' 'UNKNOWN' $false "could not read ($(if ($rm) { $rm.Kind } else { 'Unknown' }))"
+            }
         }
     }
     return $rows.ToArray()
@@ -189,7 +256,10 @@ function Show-BGSwOldBluesPending {
         $inv = [System.Globalization.CultureInfo]::InvariantCulture
         $utc = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
         $pending = @()
-        foreach ($i in @(Get-CachedRDSInstances -Quiet)) {
+        $instList = @(Get-CachedRDSInstances -Quiet)
+        $hasClusters = $false
+        foreach ($i in $instList) {
+            if ($i -and -not [string]::IsNullOrWhiteSpace([string]$i.DBClusterIdentifier)) { $hasClusters = $true }
             $tags = @($i.TagList | Where-Object { $_ })
             if (@($tags | Where-Object { $_.Key -eq 'bg-old-blue' -and "$($_.Value)" -eq 'true' }).Count -eq 0) { continue }
             $dateText = [string](@($tags | Where-Object { $_.Key -eq 'bg-switchover-date' } | ForEach-Object { $_.Value }) + '')[0]
@@ -202,23 +272,25 @@ function Show-BGSwOldBluesPending {
             }
             $pending += "$($i.DBInstanceIdentifier) [$($i.DBInstanceStatus)], switched over $age"
         }
-        try {
-            $clData = Invoke-AwsJson -Arguments @('rds', 'describe-db-clusters', '--profile', $global:AWSProfile)
-            foreach ($cl in @($clData.DBClusters)) {
-                if (-not $cl) { continue }
-                $tags = @($cl.TagList | Where-Object { $_ })
-                if (@($tags | Where-Object { $_.Key -eq 'bg-old-blue' -and "$($_.Value)" -eq 'true' }).Count -eq 0) { continue }
-                $dateText = [string](@($tags | Where-Object { $_.Key -eq 'bg-switchover-date' } | ForEach-Object { $_.Value }) + '')[0]
-                $when = [datetime]::MinValue
-                $age = 'unknown age'
-                if ($dateText -and [datetime]::TryParseExact($dateText, "yyyy-MM-dd'T'HH:mm:ss'Z'", $inv, $utc, [ref]$when)) {
-                    $age = ('{0:N0} h ago' -f ($nowUtc - $when).TotalHours)
-                } elseif ($dateText -and [datetime]::TryParseExact($dateText, 'yyyy-MM-dd', $inv, $utc, [ref]$when)) {
-                    $age = ('about {0:N0} day(s) ago' -f ($nowUtc - $when).TotalDays)
+        if ($hasClusters) {
+            try {
+                $clData = Invoke-AwsJson -Arguments @('rds', 'describe-db-clusters', '--profile', $global:AWSProfile)
+                foreach ($cl in @($clData.DBClusters)) {
+                    if (-not $cl) { continue }
+                    $tags = @($cl.TagList | Where-Object { $_ })
+                    if (@($tags | Where-Object { $_.Key -eq 'bg-old-blue' -and "$($_.Value)" -eq 'true' }).Count -eq 0) { continue }
+                    $dateText = [string](@($tags | Where-Object { $_.Key -eq 'bg-switchover-date' } | ForEach-Object { $_.Value }) + '')[0]
+                    $when = [datetime]::MinValue
+                    $age = 'unknown age'
+                    if ($dateText -and [datetime]::TryParseExact($dateText, "yyyy-MM-dd'T'HH:mm:ss'Z'", $inv, $utc, [ref]$when)) {
+                        $age = ('{0:N0} h ago' -f ($nowUtc - $when).TotalHours)
+                    } elseif ($dateText -and [datetime]::TryParseExact($dateText, 'yyyy-MM-dd', $inv, $utc, [ref]$when)) {
+                        $age = ('about {0:N0} day(s) ago' -f ($nowUtc - $when).TotalDays)
+                    }
+                    $pending += "$($cl.DBClusterIdentifier) [Aurora cluster, $($cl.Status)], switched over $age"
                 }
-                $pending += "$($cl.DBClusterIdentifier) [Aurora cluster, $($cl.Status)], switched over $age"
-            }
-        } catch { Write-RdsIgnored $_ }
+            } catch { Write-RdsIgnored $_ }
+        }
         if ($pending.Count -gt 0) {
             Write-Host "Old Blue(s) waiting for a decision (delete or keep):" -ForegroundColor Yellow
             foreach ($p in $pending) { Write-Host "  - $p" -ForegroundColor Yellow }
@@ -273,4 +345,101 @@ function Get-BGSwSavedProductionResourceId {
         if ($saved.production -and $saved.production.resourceId) { return [string]$saved.production.resourceId }
     } catch { Write-RdsIgnored $_ }
     return $null
+}
+
+function ConvertTo-BGSwResourceDetailObject {
+    param($Raw, [string]$Type = 'db')
+    if (-not $Raw) { return $null }
+    if ($Type -eq 'cluster') {
+        $c = if ($Raw.PSObject.Properties['DBClusters'] -and $Raw.DBClusters) { @($Raw.DBClusters)[0] } else { $null }
+        if (-not $c) { return $null }
+        $cHasTags = ($null -ne $c.PSObject.Properties['TagList'])
+        $cTags = if ($cHasTags) { @($c.TagList | Where-Object { $_ }) } else { @() }
+        return [PSCustomObject]@{
+            Id = [string]$c.DBClusterIdentifier; Type = 'cluster'; Status = [string]$c.Status
+            Engine = [string]$c.Engine; EngineVersion = [string]$c.EngineVersion
+            DeletionProtection = [bool]$c.DeletionProtection; Arn = [string]$c.DBClusterArn
+            ResourceId = [string]$c.DbClusterResourceId; GlobalClusterId = [string]$c.GlobalClusterIdentifier
+            EngineMode = [string]$c.EngineMode; BacktrackWindow = [int]$c.BacktrackWindow
+            MasterSecretArn = (Get-RdsMasterSecretArn -Resource $c); ReadReplicas = @()
+            ClusterId = [string]$c.DBClusterIdentifier
+            Members = @(@($c.DBClusterMembers) | Where-Object { $_ -and $_.DBInstanceIdentifier } | ForEach-Object { [string]$_.DBInstanceIdentifier })
+            Endpoint = [string]$c.Endpoint; IsReadReplica = $false; TagList = $cTags; HasTagList = $cHasTags
+        }
+    }
+    $d = if ($Raw.PSObject.Properties['DBInstances'] -and $Raw.DBInstances) { @($Raw.DBInstances)[0] } else { $null }
+    if (-not $d) { return $null }
+    $dHasTags = ($null -ne $d.PSObject.Properties['TagList'])
+    $dTags = if ($dHasTags) { @($d.TagList | Where-Object { $_ }) } else { @() }
+    return [PSCustomObject]@{
+        Id = [string]$d.DBInstanceIdentifier; Type = 'db'; Status = [string]$d.DBInstanceStatus
+        Engine = [string]$d.Engine; EngineVersion = [string]$d.EngineVersion
+        DeletionProtection = [bool]$d.DeletionProtection; Arn = [string]$d.DBInstanceArn
+        ResourceId = [string]$d.DbiResourceId
+        ReadReplicas = @(@($d.ReadReplicaDBInstanceIdentifiers) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        GlobalClusterId = ''; EngineMode = ''; BacktrackWindow = 0
+        MasterSecretArn = (Get-RdsMasterSecretArn -Resource $d); ClusterId = [string]$d.DBClusterIdentifier
+        Members = @(); Endpoint = $(if ($d.Endpoint) { [string]$d.Endpoint.Address } else { '' })
+        IsReadReplica = (-not [string]::IsNullOrEmpty([string]$d.ReadReplicaSourceDBInstanceIdentifier))
+        TagList = $dTags; HasTagList = $dHasTags
+    }
+}
+
+function Get-BGSwResourceDetailsBatch {
+    <#
+    .DESCRIPTION
+    Fetches Get-BGSwResourceDetails for multiple { Key; Id; Type } specs in parallel via Invoke-ParallelAwsRead.
+    Deduplicates identical Type|Id requests. Returns hashtable Key -> @{ Ok; Details; Kind; Error }.
+    #>
+    param([object[]]$Items, [int]$ThrottleLimit = 6)
+    $out = @{}
+    $list = @($Items | Where-Object { $_ -and $_.Key -and $_.Id })
+    if ($list.Count -eq 0) { return $out }
+    $unique = @{}
+    $specs = New-Object System.Collections.Generic.List[object]
+    foreach ($it in $list) {
+        $t = if ($it.Type) { [string]$it.Type } else { 'db' }
+        $uKey = "$t|$($it.Id)"
+        if (-not $unique.ContainsKey($uKey)) {
+            $unique[$uKey] = $t
+            $cliArgs = if ($t -eq 'cluster') { @('rds', 'describe-db-clusters', '--db-cluster-identifier', [string]$it.Id, '--profile', $global:AWSProfile) }
+                    else { @('rds', 'describe-db-instances', '--db-instance-identifier', [string]$it.Id, '--profile', $global:AWSProfile) }
+            $specs.Add(@{ Key = $uKey; Args = $cliArgs })
+        }
+    }
+    $res = Invoke-ParallelAwsRead -Specs $specs.ToArray() -ThrottleLimit $ThrottleLimit
+    foreach ($it in $list) {
+        $t = if ($it.Type) { [string]$it.Type } else { 'db' }
+        $r = $res["$t|$($it.Id)"]
+        if ($r -and $r.Ok) {
+            $out[[string]$it.Key] = [PSCustomObject]@{ Ok = $true; Details = (ConvertTo-BGSwResourceDetailObject -Raw $r.Data -Type $t); Kind = ''; Error = '' }
+        } elseif ($r -and $r.Kind -eq 'NotFound') {
+            $out[[string]$it.Key] = [PSCustomObject]@{ Ok = $true; Details = $null; Kind = 'NotFound'; Error = '' }
+        } else {
+            $out[[string]$it.Key] = [PSCustomObject]@{ Ok = $false; Details = $null; Kind = $(if ($r) { $r.Kind } else { 'Unknown' }); Error = $(if ($r) { $r.Error } else { 'describe failed' }) }
+        }
+    }
+    return $out
+}
+
+function Get-BGSwDeploymentsByIdParallel {
+    # Fetches multiple Blue/Green deployments by identifier concurrently. Returns hashtable Id -> @{ Ok; Deployment; Kind; Error }.
+    param([string[]]$Ids, [int]$ThrottleLimit = 6)
+    $out = @{}
+    $list = @($Ids | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+    if ($list.Count -eq 0) { return $out }
+    $specs = @($list | ForEach-Object { @{ Key = $_; Args = @('rds', 'describe-blue-green-deployments', '--blue-green-deployment-identifier', $_, '--profile', $global:AWSProfile) } })
+    $res = Invoke-ParallelAwsRead -Specs $specs -ThrottleLimit $ThrottleLimit
+    foreach ($id in $list) {
+        $r = $res[$id]
+        if ($r -and $r.Ok) {
+            $dep = if ($r.Data -and $r.Data.BlueGreenDeployments -and @($r.Data.BlueGreenDeployments).Count -gt 0) { @($r.Data.BlueGreenDeployments)[0] } else { $null }
+            $out[$id] = [PSCustomObject]@{ Ok = $true; Deployment = $dep; Kind = ''; Error = '' }
+        } elseif ($r -and $r.Kind -eq 'NotFound') {
+            $out[$id] = [PSCustomObject]@{ Ok = $true; Deployment = $null; Kind = 'NotFound'; Error = '' }
+        } else {
+            $out[$id] = [PSCustomObject]@{ Ok = $false; Deployment = $null; Kind = $(if ($r) { $r.Kind } else { 'Unknown' }); Error = $(if ($r) { $r.Error } else { 'describe failed' }) }
+        }
+    }
+    return $out
 }
