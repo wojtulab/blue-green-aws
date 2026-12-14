@@ -116,13 +116,8 @@
     }
     Write-Host ""
     foreach ($c in $toRun) { Show-RdsPlannedCommand -Arguments @("rds", "switchover-blue-green-deployment", "--blue-green-deployment-identifier", $c.BGId, "--switchover-timeout", "$timeout") -Label "Switchover command ($($c.BGName))" }
-    # DBA-10: on PROD each production name is typed (one confirmation per deployment, not one for the whole batch)
-    $batchConfirmed = $true
-    if ((Get-ProfileEnvironmentClass) -eq 'PROD') {
-        foreach ($c in $toRun) { if (-not (Confirm-CriticalAction -Action 'PROMOTE' -Resources @($c.SourceId))) { $batchConfirmed = $false; break } }
-    } else {
-        $batchConfirmed = [bool](Confirm-CriticalAction -Action 'PROMOTE' -Resources @($toRun | ForEach-Object { $_.SourceId }))
-    }
+    # One confirmation for the whole batch (also on PROD: one name for one deployment, 'PROMOTE <n>' for several)
+    $batchConfirmed = [bool](Confirm-CriticalAction -Action 'PROMOTE' -Resources @($toRun | ForEach-Object { $_.SourceId }))
     if (-not $batchConfirmed) {
         Write-Host "Operation cancelled." -ForegroundColor Yellow
         Read-Host "Press Enter to menu..." | Out-Null
@@ -226,9 +221,9 @@
         }
         Clear-InstanceCache
 
-        # --- Report the real old Blue state once (stopping takes minutes); R re-checks ---
+        # --- Report the real old Blue state once (stopping takes minutes) and go on: 'stopping' is fine ---
         $pendingStops = @($toStop | Where-Object { $_.StopResult -eq "stopping" })
-        while ($pendingStops.Count -gt 0) {
+        if ($pendingStops.Count -gt 0) {
             Write-Host ""
             Write-Host "Checking old Blue status..." -ForegroundColor Cyan
             foreach ($c in $pendingStops) {
@@ -238,9 +233,6 @@
                 } catch { Write-RdsIgnored $_ }
                 Write-Host "    $($c.OldBlueId): $($c.StopResult)" -ForegroundColor Gray
             }
-            Write-Host ""
-            $resp = "$(Read-Host "Press R to refresh the status, or Enter to continue")".Trim()
-            if ($resp -ine 'R') { break }
         }
         Clear-InstanceCache
         if ($sequential) {

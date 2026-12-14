@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "9dbf9bd1dbeb4b3c49babf11433542a36ca8481fb666b477e5cdbff53b4f8c1b"
+      "sha256": "856399359a0d0dce94023c4507f8832a90687ab581035cb8657290110c1a75bb"
     },
     {
       "name": "10-core-base.ps1",
@@ -142,7 +142,7 @@
     },
     {
       "name": "46b-bg-switchover-delete.ps1",
-      "sha256": "d95202458e1ac5a17ad8d419d337bf764220d4b8316e49ecbe8f76a1335728a5"
+      "sha256": "7ce8709e81eaec30651f8c348a813c1644f8aaa07bf4efc42b127726b3fba525"
     },
     {
       "name": "47-inventory.ps1",
