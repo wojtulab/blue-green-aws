@@ -786,7 +786,7 @@ function Remove-RDS-Interactive {
                         $rrNames = (@($hits | ForEach-Object { [string]$_.ReplicaId }) -join ', ')
                         Write-Host ""
                         Write-Host "REMINDER: Primary '$candPrimary' has saved Read Replica(s) ready to recreate: $rrNames" -ForegroundColor Yellow
-                        Write-Host "          Open RDS Management -> 'Recreate Saved Read Replica' to recreate them now." -ForegroundColor Cyan
+                        Write-Host "          Open RDS Management -> Read Replicas -> 'Recreate Saved Read Replica' to recreate them now." -ForegroundColor Cyan
                     }
                 }
             }

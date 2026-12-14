@@ -76,57 +76,7 @@ function Invoke-ShellEntryMenu {
     return 'Done'
 }
 
-function Get-RdsMenuEntries {
-    $rrActionCount = try { Get-BGReadReplicaActionCount -ProfileName $global:AWSProfile } catch { 0 }
-    $rrMenuLabel = if ($rrActionCount -gt 0) { "Recreate Saved Read Replica [$rrActionCount]" } else { "Recreate Saved Read Replica" }
-    return @(
-        (New-ShellMenuEntry -Label "Instance Reports" -Command 'Show-InstanceReports-Menu'),
-        (New-ShellMenuEntry -Label "Other Reports" -Command 'Show-OtherReports-Menu'),
-        (New-ShellMenuSeparator),
-        (New-ShellMenuEntry -Label "Start Instance(s)" -Command 'Start-RDS-Interactive'),
-        (New-ShellMenuEntry -Label "Stop Instance(s)" -Command 'Stop-RDS-Interactive'),
-        (New-ShellMenuEntry -Label "Delete Instance(s)" -Command 'Remove-RDS-Interactive'),
-        (New-ShellMenuEntry -Label "Monitor Instance State" -Command 'Monitor-RDS-State'),
-        (New-ShellMenuSeparator),
-        (New-ShellMenuEntry -Label "Create Snapshot(s)" -Command 'New-MultipleRDSSnapshots-Interactive'),
-        (New-ShellMenuEntry -Label "Delete Snapshots" -Command 'Remove-RDSSnapshot-Interactive'),
-        (New-ShellMenuEntry -Label "Active Snapshots Progress" -Command 'Monitor-Snapshot-Progress'),
-        (New-ShellMenuEntry -Label "Snapshot Tools (copy / share / retention cleanup)" -Command 'Show-SnapshotTools-Menu'),
-        (New-ShellMenuSeparator),
-        (New-ShellMenuEntry -Label "Create Blue/Green Deployment" -Command 'New-BGDeployment-Interactive'),
-        (New-ShellMenuEntry -Label "BG Deployment (multi OS patching only)" -Command 'New-BGOsPatchBatch-Interactive'),
-        (New-ShellMenuEntry -Label "Delete Blue/Green Deployment" -Command 'Remove-BGDeployment-Interactive'),
-        (New-ShellMenuEntry -Label "Create Read Replica" -Command 'New-ReadReplica-Interactive'),
-        (New-ShellMenuEntry -Label "Monitor Deployment Status" -Command 'Monitor-BGStatus-Interactive'),
-        (New-ShellMenuEntry -Label "Upgrade Database Engine" -Command 'Upgrade-Database-Interactive'),
-        (New-ShellMenuEntry -Label "Change Instance Type" -Command 'Set-RDSInstanceClass-Interactive'),
-        (New-ShellMenuEntry -Label "Update OS" -Command 'Update-OperatingSystem'),
-        (New-ShellMenuEntry -Label "Execute Switchover" -Command 'Invoke-Switchover-Interactive'),
-        (New-ShellMenuEntry -Label "Batch Switchover + Stop Old Blue" -Command 'Invoke-BatchSwitchoverStop-Interactive'),
-        (New-ShellMenuEntry -Label $rrMenuLabel -Command 'Invoke-BGReadReplicaRecreate-Interactive'),
-        (New-ShellMenuEntry -Label "Apply Pending Maintenance" -Command 'Apply-PendingMaintenance'),
-        (New-ShellMenuEntry -Label "Run Custom AWS Command" -Command 'Invoke-CustomAwsCommand-Interactive'),
-        (New-ShellMenuSeparator),
-        (New-ShellMenuEntry -Label "Tag Management (SSG-MONITORING)" -Command 'Set-RDSMonitoringTag-Interactive'),
-        (New-ShellMenuEntry -Label "Notification Settings & Tracker" -Command 'Show-NotificationSettings-Menu'),
-        (New-ShellMenuSeparator),
-        (New-ShellMenuEntry -Label "Back to Main Menu" -Kind 'Back')
-    )
-}
-
-function Show-RDS-Menu {
-    try { Start-InstanceCacheWarmJob } catch { Write-RdsIgnored $_ }
-    while ($true) {
-        if ($global:RestartSessionSelection) { return }
-        try { Invoke-BGWatcherTick } catch { Write-RdsIgnored $_ }
-        try { Invoke-PendingUpgradeStopPrompts } catch { Write-RdsIgnored $_ }
-
-        $global:InTopLevelMenu = $true
-        try { $r = Invoke-ShellEntryMenu -Title "RDS Management" -Entries (Get-RdsMenuEntries) }
-        finally { $global:InTopLevelMenu = $false }
-        if ($global:RestartSessionSelection -or $r -in @('Restart', 'Back', 'Quit')) { return }
-    }
-}
+# RDS Management menus live in src/90b-rds-menus.ps1.
 
 function Get-EC2MenuEntries {
     return @(

@@ -434,33 +434,38 @@ function global:Invoke-BGReadReplicaRecreate {
         }
     }
 
-    # 3b. Same-Region replica must be in the primary's VPC (DBSubnetGroupNotAllowedFault otherwise). The saved subnet
-    # group may be in another VPC than the current primary: then the primary's subnet group and security groups are used.
-    $createRecord = $Record
-    $primaryVpcNow = if ($primaryInst.PSObject.Properties['DBSubnetGroup'] -and $primaryInst.DBSubnetGroup) { [string]$primaryInst.DBSubnetGroup.VpcId } else { '' }
-    if (-not [bool]$Record.IsCrossRegion -and $primaryVpcNow -and $c.DBSubnetGroupName) {
-        $savedVpc = [string]$c.VpcId
-        if (-not $savedVpc) {
-            try {
-                $sgResp = Invoke-AwsJson -Arguments @('rds', 'describe-db-subnet-groups', '--db-subnet-group-name', [string]$c.DBSubnetGroupName, '--profile', $global:AWSProfile)
-                $savedVpc = [string](@($sgResp.DBSubnetGroups)[0].VpcId)
-            } catch { Write-RdsIgnored $_ }
-        }
-        if ($savedVpc -and $savedVpc -ne $primaryVpcNow) {
-            # real copies (PSObject.Copy() of a PSCustomObject keeps no properties): the saved record stays unchanged
-            $c2 = [PSCustomObject]@{}; foreach ($pp in $c.PSObject.Properties) { $c2 | Add-Member -NotePropertyName $pp.Name -NotePropertyValue $pp.Value }
-            $c2.DBSubnetGroupName = [string]$primaryInst.DBSubnetGroup.DBSubnetGroupName
-            $c2.VpcId = $primaryVpcNow
-            $c2.VpcSecurityGroupIds = @(@($primaryInst.VpcSecurityGroups) | Where-Object { $_ -and $_.VpcSecurityGroupId } | ForEach-Object { [string]$_.VpcSecurityGroupId } | Select-Object -Unique)
-            $createRecord = [PSCustomObject]@{}; foreach ($pp in $Record.PSObject.Properties) { $createRecord | Add-Member -NotePropertyName $pp.Name -NotePropertyValue $(if ($pp.Name -eq 'Config') { $c2 } else { $pp.Value }) }
-            Write-Host "Saved subnet group '$($c.DBSubnetGroupName)' is in VPC '$savedVpc', the primary is in '$primaryVpcNow'." -ForegroundColor Yellow
-            Write-Host "Using the primary's subnet group '$($c2.DBSubnetGroupName)' and security groups: $($c2.VpcSecurityGroupIds -join ', ')" -ForegroundColor Yellow
-            Write-Log "Read Replica '$rrId': subnet group $($c.DBSubnetGroupName) ($savedVpc) replaced with $($c2.DBSubnetGroupName) ($primaryVpcNow)" -NoConsole
-        }
+    # 3b. Resolve live primary ARN/VPC and target VPC so same-Region different-VPC replicas use the full
+    # source ARN + --source-region (auto-generating PreSignedUrl in AWS CLI v2), which AWS requires for a
+    # DB subnet group in another VPC. Never falls back to the primary's VPC.
+    $primarySubnetGroup = if ($primaryInst.PSObject.Properties['DBSubnetGroup'] -and $primaryInst.DBSubnetGroup) { $primaryInst.DBSubnetGroup } else { $null }
+    $primaryVpcNow = if ($primarySubnetGroup -and $primarySubnetGroup.VpcId) { [string]$primarySubnetGroup.VpcId } elseif ($Record.PSObject.Properties['PrimaryVpcId']) { [string]$Record.PrimaryVpcId } else { '' }
+    $primaryArnNow = if ($primaryInst.PSObject.Properties['DBInstanceArn'] -and $primaryInst.DBInstanceArn) { [string]$primaryInst.DBInstanceArn }
+                     elseif ($c.PSObject.Properties['SourceDBInstanceArn'] -and $c.SourceDBInstanceArn) { [string]$c.SourceDBInstanceArn }
+                     elseif ($Record.PSObject.Properties['PrimaryArn'] -and $Record.PrimaryArn) { [string]$Record.PrimaryArn }
+                     else { '' }
+    $replicaVpcNow = if ($c.PSObject.Properties['VpcId'] -and $c.VpcId) { [string]$c.VpcId } elseif ($Record.PSObject.Properties['ReplicaVpcId']) { [string]$Record.ReplicaVpcId } else { '' }
+    if (-not [bool]$Record.IsCrossRegion -and -not $replicaVpcNow -and $c.DBSubnetGroupName) {
+        try {
+            $sgDescArgs = @('rds', 'describe-db-subnet-groups', '--db-subnet-group-name', [string]$c.DBSubnetGroupName, '--profile', $global:AWSProfile)
+            if ($rrReg) { $sgDescArgs += @('--region', $rrReg) }
+            $sgResp = Invoke-AwsJson -Arguments $sgDescArgs
+            if ($sgResp -and $sgResp.DBSubnetGroups) { $replicaVpcNow = [string](@($sgResp.DBSubnetGroups)[0].VpcId) }
+        } catch { Write-RdsIgnored $_ }
     }
+    $isDiffVpcNow = [bool]((-not [bool]$Record.IsCrossRegion) -and $primaryVpcNow -and $replicaVpcNow -and ($primaryVpcNow -ine $replicaVpcNow))
 
     # 4. Build commands and confirm
-    $createArgs = @(Get-BGReadReplicaCreateArguments -Snapshot $createRecord -TargetParameterGroup $targetPg -OmitParameterGroup:$omitPg -TargetOptionGroup $targetOg -OmitOptionGroup:$omitOg -ProfileName $global:AWSProfile)
+    $createOpts = @{
+        TargetParameterGroup = $targetPg
+        OmitParameterGroup   = $omitPg
+        TargetOptionGroup    = $targetOg
+        OmitOptionGroup      = $omitOg
+        ProfileName          = $global:AWSProfile
+        SourceArn            = $primaryArnNow
+        PrimaryVpcId         = $primaryVpcNow
+        ReplicaVpcId         = $replicaVpcNow
+    }
+    $createArgs = @(Get-BGReadReplicaCreateArguments -Snapshot $Record @createOpts)
     $postModArgs = @(Get-BGReadReplicaPostModifyArguments -Snapshot $Record -ProfileName $global:AWSProfile -TargetParameterGroup $targetPg -OmitParameterGroup:$omitPg -PrimaryParameterGroup $primaryPg)
 
     $pgCreateSupported = Test-BGReadReplicaCreateSupportsParameterGroup -Engine ([string]$c.Engine) -IsCrossRegion ([bool]$Record.IsCrossRegion)
@@ -478,8 +483,9 @@ function global:Invoke-BGReadReplicaRecreate {
     Write-Host "Recreation Summary:" -ForegroundColor Cyan
     Write-Host ("  Replica ID       : {0}" -f $rrId) -ForegroundColor White
     Write-Host ("  Class / MultiAZ  : {0} / MultiAZ={1} / AZ={2}" -f $c.DBInstanceClass, $c.MultiAZ, $c.AvailabilityZone) -ForegroundColor White
-    Write-Host ("  Subnet Group/VPC : {0} ({1})" -f $createRecord.Config.DBSubnetGroupName, $createRecord.Config.VpcId) -ForegroundColor White
-    Write-Host ("  Security Groups  : {0}" -f ((@($createRecord.Config.VpcSecurityGroupIds) -join ', '))) -ForegroundColor White
+    $vpcNote = if ($isDiffVpcNow) { " [DIFFERENT VPC from primary $primaryVpcNow -> Source ARN + --source-region]" } else { '' }
+    Write-Host ("  Subnet Group/VPC : {0} ({1}){2}" -f $c.DBSubnetGroupName, $replicaVpcNow, $vpcNote) -ForegroundColor $(if ($isDiffVpcNow) { 'Yellow' } else { 'White' })
+    Write-Host ("  Security Groups  : {0}" -f ((@($c.VpcSecurityGroupIds) -join ', '))) -ForegroundColor White
     Write-Host ("  Storage          : {0} (Max={1}, IOPS={2}, Thru={3})" -f $c.StorageType, $c.MaxAllocatedStorage, $c.Iops, $c.StorageThroughput) -ForegroundColor White
     Write-Host ("  Parameter Group  : {0}" -f $pgDisplay) -ForegroundColor White
     Write-Host ("  DeletionProtect  : {0}" -f $(if ($c.DeletionProtection) { 'ON' } else { 'off' })) -ForegroundColor White

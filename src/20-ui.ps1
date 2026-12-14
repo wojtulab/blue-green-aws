@@ -92,10 +92,10 @@ function global:Get-Header-Lines {
                 $lines += Pad-Line (Get-AnsiString "   STOP PENDING: $($script:HeaderNotifyCache.StopPending) upgraded DB(s) were STOPPED before - return to menu to stop" -Color Yellow) $Width
             }
             if ($script:HeaderNotifyCache.RrPending -gt 0) {
-                $lines += Pad-Line (Get-AnsiString "   RR PENDING: $($script:HeaderNotifyCache.RrPending) deleted read replica(s) saved for recreate (RDS -> Recreate Saved Read Replica)" -Color Yellow) $Width
+                $lines += Pad-Line (Get-AnsiString "   RR PENDING: $($script:HeaderNotifyCache.RrPending) deleted read replica(s) saved for recreate (RDS -> Read Replicas -> Recreate)" -Color Yellow) $Width
             }
             if ($script:HeaderNotifyCache.RrAwaitCfg -gt 0) {
-                $lines += Pad-Line (Get-AnsiString "   RR CONFIG: $($script:HeaderNotifyCache.RrAwaitCfg) read replica(s) awaiting post-create modify (RDS -> Recreate Saved Read Replica)" -Color Cyan) $Width
+                $lines += Pad-Line (Get-AnsiString "   RR CONFIG: $($script:HeaderNotifyCache.RrAwaitCfg) read replica(s) awaiting post-create modify (RDS -> Read Replicas -> Recreate)" -Color Cyan) $Width
             }
         } catch { Write-RdsIgnored $_ }
     }

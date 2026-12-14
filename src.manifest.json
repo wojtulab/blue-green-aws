@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "856399359a0d0dce94023c4507f8832a90687ab581035cb8657290110c1a75bb"
+      "sha256": "ba51c382c9adbfd1b3fea2653672ae113184c57247e927b69db8c8435ca6ba14"
     },
     {
       "name": "10-core-base.ps1",
@@ -18,7 +18,7 @@
     },
     {
       "name": "20-ui.ps1",
-      "sha256": "3c85b0c84ae6e899a1c9bdac334ce6a38a89ab4c40d6fb10aab34c50651b91de"
+      "sha256": "efb1011cbf8727400ce8dea73c811f796e74ab5159d4455e69d78059594d1627"
     },
     {
       "name": "20a-ui.ps1",
@@ -82,7 +82,7 @@
     },
     {
       "name": "42-instances-ops.ps1",
-      "sha256": "7c68b9b8a140c2827bec19cfa4466ab56e5b9a826dd281d1b5a888f772384db2"
+      "sha256": "457db94e4203a3c583c23b668473a4c4d07033b3fcf4928b05bfb4af6d3b9fa1"
     },
     {
       "name": "42a-instances-ops.ps1",
@@ -114,15 +114,15 @@
     },
     {
       "name": "44d-bg-read-replica.ps1",
-      "sha256": "f353e00589eea26120a63e9463c81d3a64ad0f3bbfdadae8eb993f929170528c"
+      "sha256": "4b4bd6ac8d23a7963dfd12802689938073ea44e3a81d229b241d700c1f0acb42"
     },
     {
       "name": "44e-bg-read-replica.ps1",
-      "sha256": "3dc78daaf5f2a02f38f577f8297efbf7428c7551c333416187ac409f33894164"
+      "sha256": "35d0ef1411a3f277fbf586f9002dba3254fcdfe5cfe3aedc41e00f6ee1a9a7db"
     },
     {
       "name": "44f-read-replica-ops.ps1",
-      "sha256": "08e378b38e3ce68ab5393c1ad59622eadb8a62d16e8657ff660bcd0d2f7e2439"
+      "sha256": "5680fa19010d5d13d143975e59b0ad2617d8dc787ab625ca4300234e3ec618f0"
     },
     {
       "name": "45-bg-monitor.ps1",
@@ -150,7 +150,7 @@
     },
     {
       "name": "48-custom-command.ps1",
-      "sha256": "3f30a1f76e8180df83815a31cff7f33dbbc314fe841f204d298d0f84c249f99f"
+      "sha256": "95eb976ed01656e038275c228f0b9190e3d3bcc2d475d442601f54e3581a3cee"
     },
     {
       "name": "49-instance-class.ps1",
@@ -158,11 +158,15 @@
     },
     {
       "name": "90-app.ps1",
-      "sha256": "c257040c61ecde2286ce012ef12ea021a80170ed5e3816fc3c7d0ec012c2f6b9"
+      "sha256": "2fbe037dbebe1222f0a5cd80a9724e3c972aa46041d65bc5b21b6452ee845abf"
     },
     {
       "name": "90a-programs.ps1",
       "sha256": "ce4e298acf329a14d4dacceeaa14a3d271084e8e4723c483c62e915c2994b40e"
+    },
+    {
+      "name": "90b-rds-menus.ps1",
+      "sha256": "c7c953ed67c5c5b7d76940d444ec6a9eea4e1370594cf1632b36b1dfa2078ac0"
     },
     {
       "name": "99-Main.ps1",

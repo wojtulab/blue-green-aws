@@ -309,6 +309,9 @@ function global:Get-BGReadReplicaCreateArguments {
     .DESCRIPTION
     Builds the exact aws rds create-db-instance-read-replica argument list from a saved snapshot.
     Optional TargetParameterGroup / TargetOptionGroup override the saved groups (e.g. after a major upgrade).
+    For cross-Region replicas AND same-Region replicas in a different VPC than the primary, uses the full
+    source DB instance ARN and --source-region (AWS CLI v2 auto-generates PreSignedUrl), which AWS RDS
+    requires to accept a DB subnet group belonging to another VPC.
     #>
     param(
         [Parameter(Mandatory = $true)]$Snapshot,
@@ -316,17 +319,40 @@ function global:Get-BGReadReplicaCreateArguments {
         [switch]$OmitParameterGroup,
         [string]$TargetOptionGroup,
         [switch]$OmitOptionGroup,
-        [string]$ProfileName
+        [string]$ProfileName,
+        [string]$SourceArn,
+        [string]$PrimaryVpcId,
+        [string]$ReplicaVpcId
     )
     $c = $Snapshot.Config
     if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = [string]$Snapshot.Profile }
     if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = [string]$global:AWSProfile }
-    $srcParam = if ($Snapshot.IsCrossRegion -and $c.SourceDBInstanceArn) { [string]$c.SourceDBInstanceArn } else { [string]$Snapshot.PrimaryId }
+
+    $isCross = [bool]$Snapshot.IsCrossRegion
+    $effPrimaryVpc = if (-not [string]::IsNullOrWhiteSpace($PrimaryVpcId)) { $PrimaryVpcId }
+                     elseif ($Snapshot.PSObject.Properties['PrimaryVpcId'] -and $Snapshot.PrimaryVpcId) { [string]$Snapshot.PrimaryVpcId }
+                     else { '' }
+    $effReplicaVpc = if (-not [string]::IsNullOrWhiteSpace($ReplicaVpcId)) { $ReplicaVpcId }
+                     elseif ($c.PSObject.Properties['VpcId'] -and $c.VpcId) { [string]$c.VpcId }
+                     elseif ($Snapshot.PSObject.Properties['ReplicaVpcId'] -and $Snapshot.ReplicaVpcId) { [string]$Snapshot.ReplicaVpcId }
+                     else { '' }
+    $isDiffVpc = [bool]((-not $isCross) -and $effPrimaryVpc -and $effReplicaVpc -and ($effPrimaryVpc -ine $effReplicaVpc))
+    $effSourceArn = if (-not [string]::IsNullOrWhiteSpace($SourceArn)) { $SourceArn }
+                    elseif ($c.PSObject.Properties['SourceDBInstanceArn'] -and $c.SourceDBInstanceArn) { [string]$c.SourceDBInstanceArn }
+                    elseif ($Snapshot.PSObject.Properties['PrimaryArn'] -and $Snapshot.PrimaryArn) { [string]$Snapshot.PrimaryArn }
+                    else { '' }
+    $useSourceArn = ($isCross -or $isDiffVpc)
+    $srcParam = if ($useSourceArn -and $effSourceArn) { $effSourceArn } else { [string]$Snapshot.PrimaryId }
+    $srcReg = if ($Snapshot.PSObject.Properties['PrimaryRegion'] -and $Snapshot.PrimaryRegion) { [string]$Snapshot.PrimaryRegion } else { '' }
+    if (-not $srcReg -and $effSourceArn -match '^arn:[^:]+:rds:([^:]+):') { $srcReg = $Matches[1] }
 
     $a = New-Object System.Collections.Generic.List[string]
     foreach ($x in @('rds', 'create-db-instance-read-replica',
         '--db-instance-identifier', [string]$c.DBInstanceIdentifier,
         '--source-db-instance-identifier', $srcParam)) { $a.Add($x) }
+    if ($useSourceArn -and $srcReg) {
+        $a.Add('--source-region'); $a.Add($srcReg)
+    }
 
     if ($c.DBInstanceClass) { $a.Add('--db-instance-class'); $a.Add([string]$c.DBInstanceClass) }
     if ([bool]$c.MultiAZ) {
