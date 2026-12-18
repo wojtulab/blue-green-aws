@@ -2,7 +2,7 @@
   "parts": [
     {
       "name": "00-Header.ps1",
-      "sha256": "6de8fcf257a67984c4cc5c82bff7dc17a771534d9edc17889b309b238bf51835"
+      "sha256": "323db1ba1b4fa5c8fab30c3a984ffcc8a9f350b996cdc1d1f11dcf19bcee3434"
     },
     {
       "name": "10-core-base.ps1",
@@ -50,7 +50,7 @@
     },
     {
       "name": "31c-sso-passkey.ps1",
-      "sha256": "996f559161253e72893f708f29e3a56affe29404e05a7f2b6dfc75c8d76cb2f2"
+      "sha256": "44e84c5745501cb0329481e02864adbe6e090dc1f9d66217280a65ce7f978c18"
     },
     {
       "name": "40-ec2-tags-monitor.ps1",
@@ -158,7 +158,7 @@
     },
     {
       "name": "90-app.ps1",
-      "sha256": "8e032ed40dbb2de88edd0fe338df4cd37b5235720760da7489d971068af18dff"
+      "sha256": "e55597019695bcad057f4e9a2e5398fb932d6a3901bb5db6cba6a9a7a9400c6e"
     },
     {
       "name": "90a-programs.ps1",

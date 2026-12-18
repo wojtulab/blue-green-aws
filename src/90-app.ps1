@@ -169,6 +169,7 @@ function Show-SettingsMenu {
             "SSO login: $ssoText",
             "SSO automation browser: $($c.SsoBrowser)",
             "SSO passkey window: $(Get-SsoPasskeyLabel)",
+            "SSO security key PIN: $(Get-SsoPinLabel)",
             "SSO automation after login: $afterLoginLabel",
             "Window at start: $($c.WindowMode)",
             "BG patching analysis client: $(if ($c.PatchingClient) { $c.PatchingClient } else { '(not set - report locked)' })",
@@ -186,17 +187,18 @@ function Show-SettingsMenu {
             0 { $c.SsoAutomation = -not [bool]$c.SsoAutomation }
             1 { $c.SsoBrowser = if ($c.SsoBrowser -eq 'Chrome') { 'Edge' } else { 'Chrome' } }
             2 { $c.SsoPasskey = switch (Get-SsoPasskeyChoice) { 'Manual' { 'SecurityKey' } 'SecurityKey' { 'Phone' } default { 'Manual' } } }
-            3 { $c.SsoAfterLogin = switch ($c.SsoAfterLogin) { 'Close' { 'Minimize' } 'Minimize' { 'Keep' } default { 'Close' } } }
-            4 {
+            3 { Edit-SsoPin; continue }   # saved in its own encrypted file, not in settings.json
+            4 { $c.SsoAfterLogin = switch ($c.SsoAfterLogin) { 'Close' { 'Minimize' } 'Minimize' { 'Keep' } default { 'Close' } } }
+            5 {
                 $c.WindowMode = if ($c.WindowMode -eq 'Maximized') { 'Normal' } else { 'Maximized' }
                 Invoke-ConsoleWindowMode -Restore
             }
-            5 { Select-ClientSetting -Key 'PatchingClient' -Title 'BG patching analysis'; continue }
-            6 { Select-ClientSetting -Key 'MinorSheetClient' -Title 'Minor upgrade sheet'; continue }
-            7 { $n = "$(Read-Host "Max servers patched per day (1-50, now $(Get-MinorSheetMaxPerDay))")".Trim() -as [int]; if ($n -ge 1 -and $n -le 50) { $c.MaxPatchPerDay = $n } else { continue } }
-            8 { Edit-AWSConfigFile; continue }
-            9 { Show-RequiredPrograms; continue }
-            10 { if (Clear-AwsSignInCache) { $global:RestartSessionSelection = $true; return }; continue }
+            6 { Select-ClientSetting -Key 'PatchingClient' -Title 'BG patching analysis'; continue }
+            7 { Select-ClientSetting -Key 'MinorSheetClient' -Title 'Minor upgrade sheet'; continue }
+            8 { $n = "$(Read-Host "Max servers patched per day (1-50, now $(Get-MinorSheetMaxPerDay))")".Trim() -as [int]; if ($n -ge 1 -and $n -le 50) { $c.MaxPatchPerDay = $n } else { continue } }
+            9 { Edit-AWSConfigFile; continue }
+            10 { Show-RequiredPrograms; continue }
+            11 { if (Clear-AwsSignInCache) { $global:RestartSessionSelection = $true; return }; continue }
             default { return }
         }
         [void](Save-UserSettings)
